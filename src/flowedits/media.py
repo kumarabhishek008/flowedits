@@ -85,6 +85,84 @@ def probe(path: str | Path) -> dict:
     }
 
 
+def run_ffmpeg_progress(args: list[str], duration: float, on_progress=None) -> None:
+    """run_ffmpeg, reporting the fraction of `duration` encoded so far (for long clip/audio jobs)."""
+    cmd = [ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1",
+           "-nostats", *args]
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True)
+        try:
+            for line in proc.stdout:
+                if on_progress and line.startswith("out_time_us=") and duration > 0:
+                    try:
+                        on_progress(min(1.0, int(line.split("=", 1)[1]) / 1e6 / duration))
+                    except ValueError:  # "N/A" before the first packet
+                        pass
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        if proc.wait() != 0:
+            err.seek(0)
+            raise FFmpegError(f"ffmpeg failed ({proc.returncode}): {err.read().decode(errors='replace')[-2000:]}")
+
+
+def probe_audio(path: str | Path) -> dict:
+    """Duration and audio presence of any media file (works for audio-only files too)."""
+    path = Path(path).expanduser().resolve()
+    if not path.exists():
+        raise FFmpegError(f"file not found: {path}")
+    info = subprocess.run([ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", str(path)],
+                          capture_output=True, text=True).stderr
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", info)
+    duration = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+    audio = re.search(r"Stream #\S+.*Audio:\s*([^\n]*)", info)
+    return {
+        "path": str(path),
+        "duration": round(duration, 3),
+        "has_audio": audio is not None,
+        "has_video": bool(re.search(r"Stream #\S+.*Video:", info)),
+        "audio_stream": audio.group(1).strip()[:120] if audio else None,
+    }
+
+
+def clip_args(src: str, out: Path, start: float, end: float, *, exact: bool, crf: int, preset: str,
+              with_audio: bool) -> list[str]:
+    """ffmpeg arguments that cut [start, end) of src into out."""
+    args = ["-ss", f"{start:.6f}", "-i", src, "-t", f"{end - start:.6f}"]
+    if not exact:
+        # Stream copy: instant and lossless, but cuts land on the nearest keyframes.
+        return args + ["-map", "0:v:0?", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero",
+                       str(out)]
+    args += ["-map", "0:v:0"] + (["-map", "0:a:0?"] if with_audio else ["-an"])
+    return args + _output_args(out.suffix.lower(), crf, preset, with_audio) + [str(out)]
+
+
+AUDIO_CODECS = {".mp3": ["-c:a", "libmp3lame", "-q:a", "2"], ".m4a": ["-c:a", "aac", "-b:a", "192k"],
+                ".wav": ["-c:a", "pcm_s16le"], ".flac": ["-c:a", "flac"], ".ogg": ["-c:a", "libopus", "-b:a", "96k"],
+                ".opus": ["-c:a", "libopus", "-b:a", "96k"]}
+# Speech band + denoise + loudness normalisation: clearer voice for listening and transcription.
+VOICE_FILTER = "highpass=f=80,lowpass=f=8000,afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11"
+
+
+def audio_args(src: str, out: Path, *, start: float | None, end: float | None, voice_only: bool,
+               mono_16k: bool = False) -> list[str]:
+    args = []
+    if start:
+        args += ["-ss", f"{start:.6f}"]
+    args += ["-i", src]
+    if end is not None:
+        args += ["-t", f"{end - (start or 0):.6f}"]
+    args += ["-vn", "-sn", "-map", "0:a:0"]
+    if voice_only:
+        args += ["-af", VOICE_FILTER]
+    if mono_16k or voice_only:
+        args += ["-ac", "1"]
+    if mono_16k:
+        args += ["-ar", "16000"]
+    return args + AUDIO_CODECS[out.suffix.lower()] + [str(out)]
+
+
 def even(n: float) -> int:
     return max(2, int(round(n / 2)) * 2)
 

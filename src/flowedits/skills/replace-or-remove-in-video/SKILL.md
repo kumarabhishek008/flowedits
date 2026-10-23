@@ -1,0 +1,25 @@
+---
+name: replace-or-remove-in-video
+description: Replace, remove, blur or recolor a logo, watermark, sign, poster or product that appears throughout a video or in photos — including only during a time range — with the flowedits MCP tools.
+---
+
+# Replace or remove something in a video
+
+1. **Open with the target.** Call `open_video(video_path, target_image_path=<image of the thing>)`. Use
+   `open_photos` for photos. Add `edit_start_time` / `edit_end_time` if only part of the video should
+   change. If you get a `job_id`, call `job_status` until it's done.
+2. **Check the detection.** The preview shows the target outlined, and the reply lists
+   `time_ranges_with_target`.
+   - Too few frames matched: call `locate_target` again with `match_threshold=0.55`, or
+     `method="features"` for tilted, rotated or moving-camera shots.
+   - The wrong thing is outlined: ask the user for a tighter crop of the target.
+3. **Apply the edit once.** It's recorded for every frame where the target appears:
+   - replace: create ONE image (see [references/replacement-images.md](references/replacement-images.md)),
+     then `apply_to_target(operation="replace", replacement_path=...)`
+   - remove: `apply_to_target(operation="remove")`
+   - hide: `operation="blur"` or `"pixelate"`
+   - solid color: `operation="fill"` with `fill_color`
+4. **Verify** with `contact_sheet(only_edited=true)`. To adjust, call `apply_to_target` again; it
+   replaces the earlier edit on those frames.
+5. **Produce the output** with `render_video` (or `save_photos`), then poll `job_status`. Tell the user
+   the `output_path`.

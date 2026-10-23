@@ -103,7 +103,9 @@ class JobManager:
                 job.status = "cancelled"
             except Exception as exc:  # reported to the client through job_status
                 job.status = "error"
-                job.error = f"{type(exc).__name__}: {exc}"
+                # Our own errors already explain the fix; show the type only for unexpected crashes.
+                expected = isinstance(exc, (ProjectError, ValueError)) or type(exc).__name__ == "FFmpegError"
+                job.error = str(exc) if expected else f"{type(exc).__name__}: {exc}"
                 job.message = traceback.format_exc(limit=3)[-1500:]
             finally:
                 job.finished_at = time.time()

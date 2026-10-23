@@ -1,6 +1,7 @@
 # flowedits
 
-An MCP server for editing videos frame by frame, and photos the same way. The AI agent handles the
+An MCP server for editing videos frame by frame (and photos the same way), cutting videos into clips, and
+turning their speech into text. The AI agent handles the
 creative part: it decides the edit and makes one replacement image (or edits a few crops). The server
 does all the mechanical work:
 
@@ -30,9 +31,10 @@ Edits are stored as a **recipe**, an ordered list of operations, not as edited p
 
 ## Tools
 
-The server's instructions include a table of **what the user says → which tool to call**. Every tool
-description starts with "Use when…" and has MCP hints (read-only / destructive), so an agent picks the
-right tools without extra prompting.
+The model reads [`system_prompt.md`](src/flowedits/skills/flowedits/system_prompt.md) before using any tool
+(see [Guide and skills](#guide-and-skills)). It's a table of **what the user says → which tool to call**,
+plus the rules. Every tool description also starts with "Use when…" and has MCP hints (read-only /
+destructive).
 
 | Tool | Use when |
 |---|---|
@@ -45,6 +47,9 @@ right tools without extra prompting.
 | `export_frames` / `update_frame` | Editing whole frames by hand |
 | `reset_frames` | Undo |
 | `contact_sheet`, `view_frame`, `list_frames`, `project_status` | Checking tracking and edits (images are returned to the model) |
+| `split_video` | Dividing a video into separate clips: `time_frames=["0:00-0:30", "0:30-1:10", "1:10-end"]` makes one file per range |
+| `extract_audio` | Getting the voice out of a video or audio file, as text (local Whisper speech-to-text with timestamps) plus `.mp3`, `.txt` and `.srt` files |
+| `read_skill` | A request matches one of the [skills](#guide-and-skills) |
 | `render_video` | Finished with a video: writes `<name>_edited.<ext>` next to the original, with audio |
 | `save_photos` | Finished with photos: writes `<name>_edited.<ext>` next to each original |
 | `job_status`, `cancel_job` | A tool returned a `job_id` (long work runs in the background) |
@@ -103,6 +108,83 @@ That's about 5 minutes in total, with no temporary disk space. Rendering runs at
 `render_video(quality="draft")` encodes faster for a quick check, and `"high"` gives the best
 quality. Use `edit_start_time`/`edit_end_time` when only part of a long video needs changing: only
 that part is searched.
+
+## Splitting a video into clips
+
+```
+split_video("~/Movies/talk.mp4", time_frames=["0:00-2:30", "2:30-5:00", "5:00-end"])
+# -> ~/Movies/talk_clips/talk_part01_00m00s-02m30s.mp4, talk_part02_..., talk_part03_...
+```
+
+- `time_frames` accepts `["0:00-0:30", "1:00 to 1:20", "1:10-end"]`, `[[0, 30], [60, 80]]`,
+  `[{"start": "0:00", "end": "0:30"}]` or one string `"0:00-0:30, 0:30-1:10"`. `end`, or a missing
+  end, means the end of the video. Ranges may overlap or leave gaps.
+- `mode="exact"` (the default) cuts on the exact frame and re-encodes. `mode="fast"` copies the
+  streams: it's instant and lossless, but cuts snap to keyframes.
+- Clips go in `<name>_clips/` next to the video. If that folder already has files, a new
+  `_clips_2/` folder is used. Pass `output_dir` to choose the folder. The video doesn't need to be
+  opened first.
+
+## Getting the voice as text
+
+```
+extract_audio("~/Movies/talk.mp4")
+# -> transcript + timestamped segments in the reply,
+#    talk_voice.mp3, talk_voice_transcript.txt and talk_voice.srt next to the video
+```
+
+LLMs like Claude can't listen to audio through MCP, so `extract_audio` turns speech into text **locally**
+with [faster-whisper](https://github.com/SYSTRAN/faster-whisper). No API key is needed, and the model is
+downloaded once into the Hugging Face cache on first use.
+
+- `model`: `tiny` / `base` (the default, fast) or `small` / `medium` (more accurate). `large-v3` and
+  `turbo` give the best results but are slow on a CPU. `language` is detected automatically.
+- `start_time` / `end_time` transcribe part of the file. Timestamps stay on the original timeline.
+- `voice_only=true` (the default) saves a cleaned-up voice track (speech band, denoise, loudness).
+  The transcript always uses the unfiltered audio.
+- `include_audio=true` also attaches the audio file to the reply (up to 10 MB), for models that accept
+  audio input.
+- Works on audio files too (`.mp3`, `.m4a`, `.wav`, …). Speech-to-text runs in a separate worker
+  process, because its decoder library clashes with OpenCV's inside one macOS process.
+
+## Guide and skills
+
+**`system_prompt.md` is read before any tool is used.** It lives in
+[`src/flowedits/skills/flowedits/system_prompt.md`](src/flowedits/skills/flowedits/system_prompt.md) and
+reaches the model three ways:
+
+1. It's the server's **MCP instructions**. Claude Code, Claude Desktop and Codex put these in the
+   model's context before it calls any tool.
+2. It's **attached to the first tool result** of every session, for clients that ignore server
+   instructions.
+3. It's an MCP resource (`flowedits://system_prompt`) and part of the `flowedits` skill.
+
+**Skills** are task recipes in [`src/flowedits/skills/`](src/flowedits/skills). Each one is a folder
+with a `SKILL.md` and optional resource files. That's the same format Claude Code and Codex use.
+
+| Skill | For |
+|---|---|
+| `flowedits` | The core guide (`SKILL.md` + `system_prompt.md`) |
+| `replace-or-remove-in-video` | Replace, remove or blur a logo or object, with a reference on making replacement images |
+| `split-video-into-clips` | Turning "cut it into parts" into `time_frames` |
+| `transcribe-video` | Transcripts, subtitles, "what is said" |
+
+- **In every MCP client:** the server lists all skills in its instructions and serves them through
+  `read_skill(name)`, MCP resources (`flowedits://skills/<name>/<file>`) and MCP prompts
+  (`skill-<name>`). Restart the server after adding a skill.
+- **As native Claude Code and Codex skills:**
+
+  ```bash
+  uv run flowedits-skills install     # symlinks each skill into ~/.claude/skills and ~/.codex/skills
+  uv run flowedits-skills list
+  uv run flowedits-skills uninstall   # removes only the links it created
+  ```
+
+  The links point at this repo, so edits show up right away. After adding a new skill folder, run
+  `install` again. Existing skills with the same name that aren't flowedits links are never touched.
+- **Adding a skill:** create `src/flowedits/skills/<name>/SKILL.md` with `name` and `description` front
+  matter, as explained in [the skills README](src/flowedits/skills/README.md). To keep your own skills
+  elsewhere, list their folders in `FLOWEDITS_SKILLS_DIRS`.
 
 ## Photos
 
@@ -196,6 +278,7 @@ claude mcp add flowedits -- uv --directory /Users/abhishek/flowedits run flowedi
 |---|---|---|
 | `FLOWEDITS_WORKSPACE` | `~/.flowedits/projects` | Where projects (detections, edit recipes, photo copies) are stored |
 | `FLOWEDITS_SEARCH_DIRS` | (none) | Extra folders, separated by `:`, to search when only a file name is given |
+| `FLOWEDITS_SKILLS_DIRS` | (none) | Extra skill folders, separated by `:` |
 | `FFMPEG_BINARY` | ffmpeg on `PATH`, otherwise the bundled build | ffmpeg to use |
 
 ## Tips

@@ -17,7 +17,9 @@ from .workspace import IMAGE_EXTS, ProjectError
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp", ".ts",
               ".mts", ".m2ts", ".gif"}
-KIND_EXTS = {"video": VIDEO_EXTS, "image": IMAGE_EXTS, "any": VIDEO_EXTS | IMAGE_EXTS}
+AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".aiff", ".aif", ".wma"}
+KIND_EXTS = {"video": VIDEO_EXTS, "image": IMAGE_EXTS, "audio": AUDIO_EXTS, "media": VIDEO_EXTS | AUDIO_EXTS,
+             "any": VIDEO_EXTS | IMAGE_EXTS | AUDIO_EXTS}
 
 SEARCH_DEPTH = 4
 MAX_ENTRIES = 60_000  # bound the scan so a huge home folder can't stall a tool call

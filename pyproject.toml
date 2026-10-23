@@ -9,6 +9,7 @@ dependencies = [
     "numpy>=1.26",
     "opencv-python-headless>=4.9",
     "imageio-ffmpeg>=0.5.1",
+    "faster-whisper>=1.1",
 ]
 
 [project.optional-dependencies]
@@ -16,6 +17,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 flowedits = "flowedits.server:main"
+flowedits-skills = "flowedits.skill_registry:main"
 
 [build-system]
 requires = ["hatchling"]

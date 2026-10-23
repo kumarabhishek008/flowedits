@@ -10,13 +10,15 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import threading
 from typing import Annotated, Literal
 
-from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver import Audio, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import Field
 
+from . import audio, clips, skill_registry
 from . import operations as ops
 from .jobs import JOBS, Job
 from .media import FFmpegError
@@ -24,46 +26,9 @@ from .paths import find_media as find_files
 from .paths import resolve_media_path
 from .workspace import ProjectError, delete_project, list_projects, workspace_root
 
-INSTRUCTIONS = f"""\
-flowedits edits VIDEOS and PHOTOS. You never handle frames yourself: open the media, describe the
-edit, render. Pick tools by what the user asks:
-
-| User says / wants                                         | Do this                                              |
-|-----------------------------------------------------------|------------------------------------------------------|
-| gives a video (any path form, or just a file name)        | open_video(video_path, target_image_path if given)   |
-| gives a photo or a folder of photos                       | open_photos(photo_path, target_image_path if given)  |
-| "replace/swap this logo/image/poster with X"              | open_* with target -> make ONE image of X -> apply_to_target(operation="replace", replacement_path=...) |
-| "remove/erase/delete this logo/watermark/object"          | open_* with target -> apply_to_target(operation="remove") |
-| "hide/blur/censor/pixelate it"                            | apply_to_target(operation="blur" or "pixelate")      |
-| "cover it with a color"                                   | apply_to_target(operation="fill", fill_color="#hex") |
-| "show different images over time on it"                   | save images in a folder -> apply_to_target(replace, replacement_path=<folder>) |
-| "only between 0:12 and 0:18" / "first 5 seconds"          | open_video(..., edit_start_time, edit_end_time)      |
-| a different change for specific frames                    | export_target_regions -> edit crops -> import_target_regions |
-| edit whole frames by hand                                 | export_frames -> edit files -> update_frame          |
-| "undo" / "go back"                                        | reset_frames                                         |
-| "show me" / check the result                              | contact_sheet(only_edited=true) or view_frame        |
-| finished editing a video                                  | render_video(project_id)                             |
-| finished editing photos                                   | save_photos(project_id)                              |
-| can't find the file                                       | find_media(query)                                    |
-
-Defaults and rules:
-- Pass paths exactly as the user gave them; quotes, escaped spaces, file:// and bare names are resolved.
-- The target image is the thing to change; it should be a tight crop of how it looks in the media.
-  If no target is found, retry locate_target with match_threshold 0.55 or method="features".
-- apply_to_target is instant (the edit is recorded); the pixels are produced by render_video /
-  save_photos. Always finish with one of them and give the user the output path.
-- Results are saved next to the original as <name>_edited.<ext>. Only use replace_original=true when
-  the user explicitly asks to overwrite the original (a <name>.original.<ext> backup is kept).
-- Long videos (up to tens of thousands of frames, e.g. 10+ min at 30-60 fps) are supported. Tools that
-  take long (open_video/open_photos with a target, locate_target, export_*, render_video, save_photos)
-  return the result directly when done within ~40 s, otherwise a job_id: then call job_status(job_id)
-  repeatedly (each call waits up to ~40 s) until status is "done", and tell the user the progress.
-- trim_start_time/trim_end_time CUT the output video; edit_start_time/edit_end_time only limit WHERE
-  edits happen (the full video is kept). Times: 12, 12.5, "12s", "0:12", "00:00:12.5".
-- Frame indices accept ints, lists or ranges like "0-40,55". Edits start from the original frames by
-  default (base="original"), so re-running apply_to_target with other settings is safe.
-Workspace: {workspace_root()}
-"""
+# The model-facing guide lives in skills/flowedits/system_prompt.md (also installed as a skill for
+# Claude Code / Codex); every other skill folder is listed after it.
+INSTRUCTIONS = skill_registry.instructions() + f"\nWorkspace: {workspace_root()}\n"
 
 mcp = MCPServer("flowedits", instructions=INSTRUCTIONS)
 
@@ -101,19 +66,45 @@ def tool(annotations: ToolAnnotations, name: str | None = None):
         @functools.wraps(fn)
         async def wrapper(*args, **kwargs):
             try:
-                return await fn(*args, **kwargs)
-            except (ProjectError, FFmpegError) as exc:
+                result = await fn(*args, **kwargs)
+            except (ProjectError, FFmpegError, ValueError) as exc:
                 raise ToolError(str(exc)) from exc
+            return _with_guide(result)
 
         return mcp.tool(name=name, annotations=annotations)(wrapper)
 
     return decorate
 
 
-def _out(result: dict, image: bytes | None = None) -> list:
+_guide_lock = threading.Lock()
+_guide_sent = False
+
+
+def _with_guide(result):
+    """Attach system_prompt.md to the first tool result of the session.
+
+    Clients normally put the server instructions in the model's context already; this makes sure
+    the model has read the guide even with clients that ignore MCP instructions. It's appended
+    (not prepended) so a result's first content block is always its JSON.
+    """
+    global _guide_sent
+    with _guide_lock:
+        if _guide_sent:
+            return result
+        _guide_sent = True
+    guide = ("[flowedits guide: read before using more flowedits tools; shown once per session]\n\n"
+             + skill_registry.instructions())
+    if isinstance(result, list):
+        return [*result, guide]
+    return f"{result}\n\n---\n{guide}"
+
+
+def _out(result: dict, media: bytes | Audio | None = None) -> list:
     content: list = [json.dumps(result, indent=1, default=str)]
-    if image:
-        content.append(Image(data=image, format="jpeg"))
+    if isinstance(media, Audio):
+        content.append(media)
+    elif media:
+        content.append(Image(data=media, format="jpeg"))
     return content
 
 
@@ -177,6 +168,66 @@ async def probe_video(video_path: Annotated[str, Field(description=f"The video. 
     from .media import probe
 
     return json.dumps(await _run(lambda: probe(resolve_media_path(video_path, "video"))), indent=1)
+
+
+@tool(WRITE_FILES)
+async def split_video(
+    video_path: Annotated[str, Field(description=f"The video to divide. {PastedPath}")],
+    time_frames: Annotated[
+        list[str] | list[list[float | str | None]] | list[dict] | str,
+        Field(description='Time ranges, one output video each, on the original timeline. Any of: '
+                          '["0:00-0:30", "0:30-1:10", "1:10-end"], [[0, 30], [30, 70]], '
+                          '[{"start": "0:00", "end": "0:30"}], or "0:00-0:30, 0:30-1:10". "end" = end of video.'),
+    ],
+    output_dir: Annotated[str | None, Field(description="Folder for the clips. Default: <name>_clips/ next to "
+                                                        "the video.")] = None,
+    mode: Annotated[
+        Literal["exact", "fast"],
+        Field(description="exact = frame-accurate cuts (re-encoded); fast = instant, lossless, but cuts snap to "
+                          "keyframes (up to ~2 s off)."),
+    ] = "exact",
+    quality: Literal["draft", "standard", "high"] = "standard",
+    keep_audio: bool = True,
+    wait_seconds: WaitSeconds = WAIT,
+) -> list:
+    """Use when the user wants to DIVIDE / CUT / SPLIT a video into several separate video files by time ranges
+    (each range becomes its own clip). Works directly on the file; no open_video needed."""
+    return await _job(f"split:{video_path}", "split_video", lambda job: clips.split_by_time(
+        video_path, time_frames, output_dir, mode, quality, keep_audio, job=job), wait_seconds)
+
+
+@tool(WRITE_FILES)
+async def extract_audio(
+    media_path: Annotated[str, Field(description=f"A video or audio file. {PastedPath}")],
+    start_time: Annotated[TimeValue, Field(description="Only from this time (12.5, \"0:12.5\").")] = None,
+    end_time: Annotated[TimeValue, Field(description="Only up to this time.")] = None,
+    transcribe: Annotated[bool, Field(description="Turn the speech into text (local Whisper).")] = True,
+    model: Annotated[
+        Literal["tiny", "base", "small", "medium", "large-v3", "turbo"],
+        Field(description="Speech-to-text model: tiny/base = fast, small/medium = more accurate, large-v3/turbo = "
+                          "best (slow on CPU). Downloaded once on first use."),
+    ] = "base",
+    language: Annotated[str | None, Field(description='Spoken language code ("en", "hi", "es"...). Default: '
+                                                      'auto-detect.')] = None,
+    voice_only: Annotated[bool, Field(description="Save a cleaned-up voice track (speech band, denoise, loudness) "
+                                                  "instead of the raw audio.")] = True,
+    audio_format: Literal["mp3", "m4a", "wav", "flac", "ogg"] = "mp3",
+    output_path: Annotated[str | None, Field(description="Where to save the audio. Default: <name>_voice.mp3 next "
+                                                         "to the source.")] = None,
+    include_audio: Annotated[bool, Field(description="Attach the audio to the reply (only for models that accept "
+                                                     "audio input; max 10 MB).")] = False,
+    wait_seconds: WaitSeconds = WAIT,
+) -> list:
+    """Use when the user wants the voice/audio out of a video, a transcript, subtitles, or to know what is said.
+    You cannot hear audio: this returns the speech as text with timestamps (plus .mp3, .txt and .srt files)."""
+
+    def work(job):
+        result, data = audio.extract_audio(media_path, start_time, end_time, voice_only, audio_format, transcribe,
+                                           model, language, output_path, include_audio, job=job)
+        fmt = {"mp3": "mpeg", "m4a": "mp4", "ogg": "ogg", "wav": "wav", "flac": "flac"}[audio_format]
+        return result, (Audio(data=data, format=fmt) if data else None)
+
+    return await _job(f"audio:{media_path}", "extract_audio", work, wait_seconds)
 
 
 @tool(EDIT)
@@ -484,6 +535,16 @@ async def save_photos(
 
 
 @tool(RO)
+async def read_skill(
+    name: Annotated[str | None, Field(description="Skill name; omit to list all skills.")] = None,
+    file: Annotated[str | None, Field(description="A resource file inside the skill (e.g. references/x.md).")] = None,
+) -> str:
+    """Use when a request matches one of the skills in the server instructions (or to list them): returns the
+    skill's step-by-step instructions and its resource files."""
+    return json.dumps(skill_registry.read_skill(name, file), indent=1)
+
+
+@tool(RO)
 async def job_status(job_id: str, wait_seconds: WaitSeconds = WAIT) -> list:
     """Use whenever a tool returned a job_id: waits up to wait_seconds, then returns progress/ETA, or the full
     result (and preview) once done. Keep calling until status is "done"."""
@@ -536,6 +597,32 @@ The image at {target_image_path} appears in it. Instruction: {instruction}{windo
    the target's aspect ratio, save it, apply_to_target(operation="replace", replacement_path=...).
 3. contact_sheet(only_edited=true) to verify, then render_video (videos) or save_photos (photos),
    polling job_status if needed. Report the output path."""
+
+
+def _file_reader(path):
+    def read() -> str:
+        return path.read_text()
+    return read
+
+
+def _skill_prompt(name: str):
+    def prompt() -> str:
+        return skill_registry.read_skill(name)["content"]
+    return prompt
+
+
+def _register_skills() -> None:
+    """Every skill file as an MCP resource, and every SKILL.md as an MCP prompt (slash command in clients)."""
+    mcp.resource("flowedits://system_prompt", name="system_prompt", mime_type="text/markdown",
+                 description="How to pick flowedits tools. Read before using any tool.")(skill_registry.system_prompt)
+    for skill in skill_registry.discover().values():
+        for rel in ["SKILL.md", *skill.files]:
+            mcp.resource(f"flowedits://skills/{skill.name}/{rel}", name=f"{skill.name}/{rel}",
+                         mime_type="text/markdown", description=skill.description[:200])(_file_reader(skill.path / rel))
+        mcp.prompt(name=f"skill-{skill.name}", description=skill.description[:300])(_skill_prompt(skill.name))
+
+
+_register_skills()
 
 
 def main() -> None:
