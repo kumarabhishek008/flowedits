@@ -9,27 +9,18 @@ attached to the reply for clients whose models accept audio.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 from . import media
-from .paths import clean_path, resolve_media_path
+from .paths import clean_path, resolve_media_path, unique_beside
 from .workspace import ProjectError, parse_time
 
 MODELS = ("tiny", "base", "small", "medium", "large-v3", "turbo")
 MAX_INLINE_SEGMENTS = 400
 MAX_INLINE_AUDIO_BYTES = 10_000_000
-
-def _unique_beside(src: Path, suffix: str, ext: str) -> Path:
-    folder = src.parent if os.access(src.parent, os.W_OK) else Path.home() / "Movies"
-    candidate, n = folder / f"{src.stem}{suffix}{ext}", 2
-    while candidate.exists():
-        candidate, n = folder / f"{src.stem}{suffix}_{n}{ext}", n + 1
-    return candidate
-
 
 def _srt_time(t: float) -> str:
     ms = int(round(t * 1000))
@@ -40,11 +31,17 @@ def _srt_time(t: float) -> str:
 
 
 def transcribe(wav_path: Path, model: str, language: str | None, offset: float, duration: float, job=None,
-               lo: float = 0.3) -> dict:
-    """Run the whisper worker process on a 16 kHz mono WAV; segment times are shifted by `offset`."""
+               lo: float = 0.3, hi: float = 1.0, *, word_timestamps: bool = False, initial_prompt: str | None = None,
+               vad_filter: bool = True) -> dict:
+    """Run the whisper worker process on a 16 kHz mono WAV; segment (and word) times are shifted by `offset`.
+
+    Progress is reported in [lo, hi] of the job. With word_timestamps each segment carries
+    "words": [{"w", "start", "end", "p"}].
+    """
     if job:
         job.update(lo, f"transcribing with whisper-{model} (first use downloads the model)")
-    cmd = [sys.executable, "-m", "flowedits.asr_worker", str(wav_path), model, language or ""]
+    options = {"word_timestamps": word_timestamps, "initial_prompt": initial_prompt, "vad_filter": vad_filter}
+    cmd = [sys.executable, "-m", "flowedits.asr_worker", str(wav_path), model, language or "", json.dumps(options)]
     meta, out = {}, []
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, text=True)
@@ -54,10 +51,14 @@ def transcribe(wav_path: Path, model: str, language: str | None, offset: float, 
                 if "text" not in item:
                     meta = item
                     continue
-                out.append({"start": round(offset + item["start"], 2), "end": round(offset + item["end"], 2),
-                            "text": item["text"]})
+                seg = {"start": round(offset + item["start"], 2), "end": round(offset + item["end"], 2),
+                       "text": item["text"]}
+                if "words" in item:
+                    seg["words"] = [{"w": w["w"], "start": round(offset + w["start"], 3),
+                                     "end": round(offset + w["end"], 3), "p": round(w["p"], 3)} for w in item["words"]]
+                out.append(seg)
                 if job and duration > 0:
-                    job.update(lo + (1 - lo) * min(1.0, item["end"] / duration),
+                    job.update(lo + (hi - lo) * min(1.0, item["end"] / duration),
                                f"transcribing: {item['end']:.0f}/{duration:.0f}s")
         except BaseException:
             proc.kill()
@@ -92,7 +93,7 @@ def extract_audio(media_path: str, start_time=None, end_time=None, voice_only: b
         raise ProjectError(f"start_time is past the end ({info['duration']}s)")
 
     out = Path(clean_path(output_path)).expanduser().resolve() if output_path else \
-        _unique_beside(src, "_voice" if voice_only else "_audio", ext)
+        unique_beside(src, "_voice" if voice_only else "_audio", ext)
     if output_path and out.suffix.lower() != ext:
         out = out.with_suffix(ext)
     lo = 0.3 if transcribe_speech else 1.0

@@ -1,7 +1,7 @@
 # flowedits
 
-An MCP server for editing videos frame by frame (and photos the same way), cutting videos into clips, and
-turning their speech into text. The AI agent handles the
+An MCP server for editing videos frame by frame (and photos the same way), cutting videos into clips,
+turning their speech into text, and removing pauses and speech fumbles. The AI agent handles the
 creative part: it decides the edit and makes one replacement image (or edits a few crops). The server
 does all the mechanical work:
 
@@ -49,6 +49,7 @@ destructive).
 | `contact_sheet`, `view_frame`, `list_frames`, `project_status` | Checking tracking and edits (images are returned to the model) |
 | `split_video` | Dividing a video into separate clips: `time_frames=["0:00-0:30", "0:30-1:10", "1:10-end"]` makes one file per range |
 | `extract_audio` | Getting the voice out of a video or audio file, as text (local Whisper speech-to-text with timestamps) plus `.mp3`, `.txt` and `.srt` files |
+| `analyze_cuts` / `apply_cuts` | Removing pauses, ums and fumbles: plan a reviewable cut list, then render `<name>_tightened.<ext>` with subtitles for the new timeline |
 | `read_skill` | A request matches one of the [skills](#guide-and-skills) |
 | `render_video` | Finished with a video: writes `<name>_edited.<ext>` next to the original, with audio |
 | `save_photos` | Finished with photos: writes `<name>_edited.<ext>` next to each original |
@@ -147,6 +148,70 @@ downloaded once into the Hugging Face cache on first use.
 - Works on audio files too (`.mp3`, `.m4a`, `.wav`, …). Speech-to-text runs in a separate worker
   process, because its decoder library clashes with OpenCV's inside one macOS process.
 
+## Removing pauses and fumbles
+
+Two steps, so the user can check the cut list before anything is rendered. The assistant can't hear
+the video, so every cut comes with the words it removes and the words around it.
+
+```
+analyze_cuts("~/Movies/vlog.mov")
+# -> cut list (id, time, type, confidence, removed text, context) + <name>_cutplan.json
+apply_cuts(plan_path, exclude_cut_ids=["c4"], extra_cuts=["1:05.2-1:07.8"])
+# -> vlog_tightened.mov + vlog_tightened.srt + a map from original times to new times
+```
+
+**What gets cut** (`analyze_cuts`):
+
+- **Pauses:** the audio must be silent (ffmpeg `silencedetect` at 20 dB below the speech's measured
+  EBU R128 loudness, usually -35 to -45 dB) *and* the transcript must have no words there. A pause
+  longer than `min_pause_seconds` (0.6) is shortened to `max_kept_pause_seconds` (0.35), keeping at
+  least `keep_padding_seconds` (0.15) on each side, so the speech still breathes. Whisper's word edges
+  are clipped to the measured silence, because without VAD it stretches sentence-final words over the
+  pause.
+- **Fumbles,** from Whisper word timestamps (VAD off; a disfluency prompt makes it write down "um" and
+  "uh"):
+  - repeats (keeps the last take)
+  - false starts and cut-off words
+  - self-corrections ("sorry", "no wait", "let me say that again", "scratch that", "I mean")
+  - stutters ("the the", "th- the")
+  - fillers ("um", "uh" anywhere; "like", "you know" and "so" only between pauses)
+
+  `fumble_sensitivity` (`low` / `normal` / `high`) changes the repeat window, the fragment length and
+  the minimum confidence. Emphasis like "very very" isn't cut at `normal`.
+- **Cut edges** fall between words, on frame boundaries. Cuts less than 0.25 s apart are merged
+  unless a kept word lies between them.
+- The reply lists every cut. With more than 60 cuts, pauses become one summary line and every fumble
+  is still listed. The full plan, including every word with its timestamp, is in
+  `<name>_cutplan.json`.
+
+**Rendering** (`apply_cuts`):
+
+- **Selection:** the plan's cuts, minus `exclude_cut_ids`, plus `extra_cuts`, optionally filtered with
+  `only_types`.
+- **Frame-accurate re-encode, in chunks.** Each chunk is at most 24 kept segments and 90 s of source,
+  rendered as one small ffmpeg graph and run in parallel. The chunks are joined with the concat
+  demuxer: video is copied and audio is encoded once. Frames are selected by number, not by time:
+  `-copyts` plus the `fps` filter's 1/fps time base make each frame's timestamp its frame number.
+  Every segment is padded or capped to its exact frame and sample count, so audio and video can't
+  drift across hundreds of joins. The result is checked: video frames vs decoded audio, within one
+  frame.
+- **Audio** gets a 15 ms fade-out and fade-in at every join (`audio_crossfade_ms`) to prevent
+  clicks. It's a fade rather than an overlapping crossfade, because an overlap would shorten the
+  audio at every join and break sync.
+- **Kept from the original:** resolution, frame rate (exact NTSC rates like 30000/1001), codec family
+  (HEVC stays HEVC 10-bit with the `hvc1` tag for QuickTime), colour range, primaries and transfer
+  (e.g. BT.2020 / HLG), the rotation tag, and the audio sample rate and channels.
+- **Variable frame rate:** footage with only uneven frame spacing is cut on the source's average
+  rate. Videos with long gaps between frames (static screen recordings) are first converted to a
+  constant-rate copy.
+- **Outputs:** `<name>_tightened.<ext>` and `<name>_tightened.srt` (captions for the new timeline,
+  built from the kept words) next to the original, plus `<name>_tightened_timemap.json` mapping
+  original times to new times. `replace_original=true` keeps a `<name>.original.<ext>` backup.
+
+Measured on a 5-minute 1080p, 29.97 fps talk (Apple M5, measured while other jobs were running): `analyze_cuts`
+(whisper-small) about 1.5 min, `apply_cuts` about 1.5 min. 76 cuts took it from 5:04 to 3:18, and audio
+and video were within 12 ms of each other at the end.
+
 ## Guide and skills
 
 **`system_prompt.md` is read before any tool is used.** It lives in
@@ -168,6 +233,7 @@ with a `SKILL.md` and optional resource files. That's the same format Claude Cod
 | `replace-or-remove-in-video` | Replace, remove or blur a logo or object, with a reference on making replacement images |
 | `split-video-into-clips` | Turning "cut it into parts" into `time_frames` |
 | `transcribe-video` | Transcripts, subtitles, "what is said" |
+| `remove-pauses-and-fumbles` | analyze → review the cut list with the user → apply (with a reference on cut types) |
 
 - **In every MCP client:** the server lists all skills in its instructions and serves them through
   `read_skill(name)`, MCP resources (`flowedits://skills/<name>/<file>`) and MCP prompts
@@ -182,6 +248,15 @@ with a `SKILL.md` and optional resource files. That's the same format Claude Cod
 
   The links point at this repo, so edits show up right away. After adding a new skill folder, run
   `install` again. Existing skills with the same name that aren't flowedits links are never touched.
+- **In the Claude app (Claude Desktop / claude.ai):** its Settings → Capabilities → **Skills** section
+  doesn't read `~/.claude/skills` (that folder is Claude Code's). It only shows uploaded skills. Build
+  one ZIP per skill, then upload each with **Upload skill**:
+
+  ```bash
+  uv run flowedits-skills package     # -> dist/claude-app-skills/<name>.zip
+  ```
+
+  Uploaded copies don't update themselves. Run `package` again and re-upload after changing a skill.
 - **Adding a skill:** create `src/flowedits/skills/<name>/SKILL.md` with `name` and `description` front
   matter, as explained in [the skills README](src/flowedits/skills/README.md). To keep your own skills
   elsewhere, list their folders in `FLOWEDITS_SKILLS_DIRS`.

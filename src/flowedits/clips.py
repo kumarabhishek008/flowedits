@@ -7,12 +7,11 @@ import re
 from pathlib import Path
 
 from . import media
+from .media import KEEP_CONTAINERS, QUALITY
 from .paths import clean_path, resolve_media_path
 from .workspace import ProjectError, parse_time
 
-KEEP_CONTAINERS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
 _RANGE_SPLIT = re.compile(r"\s*(?:-|–|—|\bto\b|→)\s*")
-QUALITY = {"draft": ("veryfast", 23), "standard": ("fast", 18), "high": ("medium", 16)}
 
 
 def _end_value(value):

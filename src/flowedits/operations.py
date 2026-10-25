@@ -19,7 +19,8 @@ import numpy as np
 
 from . import edit, media, render
 from .detect import TargetDetector, detect_parallel, detect_sequence, postprocess, scale_detection
-from .paths import clean_path, resolve_media_path
+from .media import KEEP_CONTAINERS, QUALITY
+from .paths import backup_path, clean_path, replace_with_backup, resolve_media_path, tmp_beside, unique_beside
 from .workspace import (
     IMAGE_EXTS,
     Project,
@@ -40,7 +41,6 @@ STRIDE_MIN_FRAMES = 900      # below this every frame gets a full search when th
 LOST_STRIDE = 5              # full search every 5th frame while the target is missing...
 LOST_MAX_STRIDE = 15         # ...widening to every 15th (0.5 s at 30 fps) when it stays away
 MAX_EXPORT = 3000
-QUALITY = {"draft": ("veryfast", 23), "standard": ("fast", 18), "high": ("medium", 16)}
 
 
 class _Progress:
@@ -727,7 +727,6 @@ def contact_sheet(project_id: str, count: int = 12, frame_indices=None, only_wit
 
 # ---- output ----------------------------------------------------------------
 
-KEEP_CONTAINERS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
 PHOTO_FORMATS = {".jpg": [cv2.IMWRITE_JPEG_QUALITY, 95], ".jpeg": [cv2.IMWRITE_JPEG_QUALITY, 95],
                  ".webp": [cv2.IMWRITE_WEBP_QUALITY, 95], ".png": [], ".bmp": [], ".tif": [], ".tiff": []}
 
@@ -740,17 +739,8 @@ def _user_video_path(project: Project) -> Path:
 
 def _edited_beside(project: Project, src: Path, ext: str, folder: Path | None = None) -> Path:
     """<folder>/<name>_edited<ext>; never overwrites a file this project didn't write itself."""
-    if folder is None:
-        folder = src.parent if os.access(src.parent, os.W_OK) else project.output_dir
-    ours = set(project.manifest.get("outputs", []))
-    candidate, n = folder / f"{src.stem}_edited{ext}", 2
-    while candidate.exists() and str(candidate) not in ours:
-        candidate, n = folder / f"{src.stem}_edited_{n}{ext}", n + 1
-    return candidate
-
-
-def _tmp_beside(dest: Path) -> Path:
-    return dest.with_name(f".{dest.stem}.flowedits-tmp{dest.suffix}")
+    return unique_beside(src, "_edited", ext, folder=folder, ours=project.manifest.get("outputs", []),
+                         fallback=project.output_dir)
 
 
 def assemble(project_id: str, output_path: str | None = None, keep_audio: bool = True, crf: int | None = None,
@@ -774,7 +764,7 @@ def assemble(project_id: str, output_path: str | None = None, keep_audio: bool =
     else:
         src = user_video
         dest = _edited_beside(project, src, src.suffix.lower() if src.suffix.lower() in KEEP_CONTAINERS else ".mp4")
-    tmp = _tmp_beside(dest)
+    tmp = tmp_beside(dest)
 
     src_info = project.manifest["source"]
     with_audio = keep_audio and src_info.get("has_audio")
@@ -820,14 +810,12 @@ def assemble(project_id: str, output_path: str | None = None, keep_audio: bool =
 
     backup = None
     if replace_original:
-        backup = user_video.with_name(f"{user_video.stem}.original{user_video.suffix}")
-        if not backup.exists():
-            # First replacement: keep the untouched original. Later ones just overwrite the edited file.
-            os.replace(user_video, backup)
+        backup = replace_with_backup(user_video, tmp)
         src_info["user_path"] = str(user_video)
         src_info["path"] = str(backup)  # future renders decode the untouched original
         project._cache.pop("source", None)
-    os.replace(tmp, dest)
+    else:
+        os.replace(tmp, dest)
 
     outputs = project.manifest.setdefault("outputs", [])
     if str(dest) not in outputs:
@@ -852,7 +840,7 @@ def assemble(project_id: str, output_path: str | None = None, keep_audio: bool =
 def _write_image(img: np.ndarray, dest: Path) -> None:
     """Write via a temp file in the same folder so a failure never leaves a half-written photo."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _tmp_beside(dest)
+    tmp = tmp_beside(dest)
     if not cv2.imwrite(str(tmp), img, PHOTO_FORMATS.get(dest.suffix.lower(), [])):
         tmp.unlink(missing_ok=True)
         raise ProjectError(f"failed to write {dest}")
@@ -886,7 +874,7 @@ def save_photos(project_id: str, output_path: str | None = None, replace_origina
         orig = Path(photos[i]["path"])
         ext = orig.suffix.lower() if orig.suffix.lower() in PHOTO_FORMATS else ".png"
         if replace_original:
-            backup = orig.with_name(f"{orig.stem}.original{orig.suffix}")
+            backup = backup_path(orig)
             if not backup.exists():  # keep the first, untouched original
                 shutil.copy2(orig, backup)
             backups.append(str(backup))

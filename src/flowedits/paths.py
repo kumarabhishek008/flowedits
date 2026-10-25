@@ -141,3 +141,41 @@ def resolve_media_path(raw: str, kind: str = "video", allow_dir: bool = False) -
     roots = ", ".join(str(r) for r in search_roots())
     raise ProjectError(f"{kind} not found: {raw!r}. Searched by name in: {roots}. Pass the full path, or add folders "
                        f"to FLOWEDITS_SEARCH_DIRS.")
+
+
+# ---- outputs next to the original -------------------------------------------------
+
+
+def unique_beside(src: Path, suffix: str, ext: str, *, folder: Path | None = None, ours=(),
+                  fallback: Path | None = None) -> Path:
+    """<folder>/<stem><suffix><ext> next to src, or _2, _3... so files we didn't write are never overwritten.
+
+    `ours` lists paths written earlier by the same project/plan, which may be replaced. When src's
+    folder isn't writable, `fallback` (default ~/Movies) is used.
+    """
+    if folder is None:
+        folder = src.parent if os.access(src.parent, os.W_OK) else (fallback or Path.home() / "Movies")
+    ours = {str(p) for p in ours}
+    candidate, n = folder / f"{src.stem}{suffix}{ext}", 2
+    while candidate.exists() and str(candidate) not in ours:
+        candidate, n = folder / f"{src.stem}{suffix}_{n}{ext}", n + 1
+    return candidate
+
+
+def tmp_beside(dest: Path) -> Path:
+    """Hidden temp name in dest's folder, so the final rename is atomic and a failure leaves no half file."""
+    return dest.with_name(f".{dest.stem}.flowedits-tmp{dest.suffix}")
+
+
+def backup_path(original: Path) -> Path:
+    return original.with_name(f"{original.stem}.original{original.suffix}")
+
+
+def replace_with_backup(original: Path, new_file: Path) -> Path:
+    """Put new_file at original's path. The first time, the untouched original is kept as
+    <name>.original.<ext>; later replacements keep that first backup and overwrite the edited file."""
+    backup = backup_path(original)
+    if not backup.exists():
+        os.replace(original, backup)
+    os.replace(new_file, original)
+    return backup

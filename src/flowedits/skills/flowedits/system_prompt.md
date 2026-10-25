@@ -24,6 +24,9 @@ edit and encodes the result. Read this before calling any flowedits tool.
 | done editing photos | `save_photos(project_id)` |
 | "split / cut / divide the video into parts / clips" at given times | `split_video(video_path, time_frames=[...])` |
 | "what does he/she say", "transcribe", "subtitles", "get the voice / audio" | `extract_audio(media_path)` — returns the speech as text with timestamps, plus .mp3, .txt and .srt files |
+| "remove the pauses", "cut the silences", "remove the ums / uhs", "remove fumbles / mistakes / repeats", "tighten this video", "jump cut it" | `analyze_cuts(media_path)` → show the user the cut list → `apply_cuts(plan_path, exclude_cut_ids=..., extra_cuts=...)` |
+| "keep that one", "don't cut c4", "also cut 1:05–1:08" (after analyze_cuts) | `apply_cuts(plan_path, exclude_cut_ids=["c4"], extra_cuts=["1:05-1:08"])` |
+| "only remove the pauses" | `apply_cuts(plan_path, only_types=["pause"])` |
 | can't find the file | `find_media(query)` |
 | length, resolution, fps of a video | `probe_video(video_path)` |
 | a task matches one of the skills listed by the server | `read_skill(name)` and follow it |
@@ -39,10 +42,11 @@ edit and encodes the result. Read this before calling any flowedits tool.
 - `apply_to_target` is instant: it records the edit and shows a preview. The pixels are produced by
   `render_video` or `save_photos`. **Always finish with one of them** and tell the user the output path.
 - Results are saved **next to the original** as `<name>_edited.<ext>`, clips go in `<name>_clips/`, and
-  audio is saved as `<name>_voice.mp3`. Use `replace_original=true` only if the user explicitly asks
+  audio is saved as `<name>_voice.mp3`, tightened videos as `<name>_tightened.<ext>` (with a `.srt`). Use `replace_original=true` only if the user explicitly asks
   to overwrite the original (a `<name>.original.<ext>` backup is kept).
 - **Long work runs in the background.** `open_video`/`open_photos` with a target, `locate_target`,
-  `export_*`, `render_video`, `save_photos`, `split_video` and `extract_audio` return the result if it
+  `export_*`, `render_video`, `save_photos`, `split_video`, `extract_audio`, `analyze_cuts` and `apply_cuts`
+  return the result if it
   finishes within ~40 s, otherwise a `job_id`. Then call `job_status(job_id)` repeatedly (each call
   waits up to ~40 s) until `status` is `"done"`, and tell the user the progress. Long videos (10+
   minutes at 30–60 fps) are supported.
@@ -54,5 +58,7 @@ edit and encodes the result. Read this before calling any flowedits tool.
   string `"0:00-0:30, 0:30-1:10"`.
 - Frame indices accept ints, lists or ranges like `"0-40,55"`. Edits start from the original frames
   (`base="original"`), so running `apply_to_target` again with other settings is safe.
-- You cannot listen to audio. To understand speech, use the transcript from `extract_audio`. Only pass
-  `include_audio=true` when the user's model can take audio input.
+- You cannot listen to audio. To understand speech, use the transcript from `extract_audio`; to decide
+  which pauses and fumbles to remove, use the transcript and cut list from `analyze_cuts` (removed text +
+  context for every cut). Never call `apply_cuts` before the user has seen the cut list, unless they
+  explicitly asked you to just do it. Only pass `include_audio=true` when the user's model can take audio input.

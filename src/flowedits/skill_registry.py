@@ -158,15 +158,44 @@ def uninstall(clients: list[str]) -> list[str]:
     return report
 
 
+def package(out_dir: Path) -> list[Path]:
+    """One ZIP per skill for the Claude app (Settings > Capabilities > Skills > Upload skill).
+
+    The app (Claude Desktop / claude.ai) doesn't read ~/.claude/skills; it only shows uploaded
+    skills. Each ZIP holds the skill folder at its root: <name>/SKILL.md plus its resource files.
+    """
+    import zipfile
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    made = []
+    for skill in discover().values():
+        archive = out_dir / f"{skill.name}.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path in sorted(skill.path.rglob("*")):
+                rel = path.relative_to(skill.path)
+                if path.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                    zf.write(path, f"{skill.name}/{rel.as_posix()}")
+        made.append(archive)
+    return made
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="flowedits-skills", description="Manage flowedits skills for Claude Code "
                                      "and Codex.")
-    parser.add_argument("command", choices=["list", "install", "uninstall"])
+    parser.add_argument("command", choices=["list", "install", "uninstall", "package"],
+                        help="install/uninstall: Claude Code + Codex skill folders; package: ZIPs to upload in "
+                             "the Claude app (Settings > Capabilities > Skills)")
+    parser.add_argument("--out", default="dist/claude-app-skills", help="package: output folder")
     parser.add_argument("--claude", action="store_true", help="only Claude Code (~/.claude/skills)")
     parser.add_argument("--codex", action="store_true", help="only Codex (~/.codex/skills)")
     args = parser.parse_args(argv)
     clients = [c for c, on in (("claude", args.claude), ("codex", args.codex)) if on] or ["claude", "codex"]
 
+    if args.command == "package":
+        for archive in package(Path(args.out).expanduser().resolve()):
+            print(f"built {archive}")
+        print("Upload each ZIP in the Claude app: Settings > Capabilities > Skills > Upload skill.")
+        return 0
     if args.command == "list":
         dirs = client_dirs()
         for s in discover().values():

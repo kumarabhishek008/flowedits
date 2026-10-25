@@ -141,8 +141,14 @@ def clip_args(src: str, out: Path, start: float, end: float, *, exact: bool, crf
 AUDIO_CODECS = {".mp3": ["-c:a", "libmp3lame", "-q:a", "2"], ".m4a": ["-c:a", "aac", "-b:a", "192k"],
                 ".wav": ["-c:a", "pcm_s16le"], ".flac": ["-c:a", "flac"], ".ogg": ["-c:a", "libopus", "-b:a", "96k"],
                 ".opus": ["-c:a", "libopus", "-b:a", "96k"]}
-# Speech band + denoise + loudness normalisation: clearer voice for listening and transcription.
-VOICE_FILTER = "highpass=f=80,lowpass=f=8000,afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11"
+# Speech band only: removes rumble and hiss. Used to measure loudness and pauses. (No denoiser here:
+# afftdn raises the floor of true silence by tens of dB, which hides pauses.)
+SPEECH_BAND = "highpass=f=80,lowpass=f=8000"
+# Speech band + denoise + loudness normalisation: clearer voice for listening.
+VOICE_FILTER = SPEECH_BAND + ",afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11"
+# Video encode presets shared by every tool that re-encodes (render_video, split_video, apply_cuts).
+QUALITY = {"draft": ("veryfast", 23), "standard": ("fast", 18), "high": ("medium", 16)}
+KEEP_CONTAINERS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
 
 
 def audio_args(src: str, out: Path, *, start: float | None, end: float | None, voice_only: bool,
@@ -161,6 +167,119 @@ def audio_args(src: str, out: Path, *, start: float | None, end: float | None, v
     if mono_16k:
         args += ["-ar", "16000"]
     return args + AUDIO_CODECS[out.suffix.lower()] + [str(out)]
+
+
+def _audio_window(src: str, start: float | None, end: float | None) -> list[str]:
+    args = ["-ss", f"{start:.6f}"] if start else []
+    args += ["-i", src]
+    if end is not None:
+        args += ["-t", f"{end - (start or 0):.6f}"]
+    return args + ["-vn", "-sn", "-map", "0:a:0"]
+
+
+def measure_volume(src: str, *, start: float | None = None, end: float | None = None,
+                   audio_filter: str | None = SPEECH_BAND) -> dict:
+    """Loudness of the audio after `audio_filter` (default: the speech band).
+
+    integrated_lufs is EBU R128 gated loudness: silence doesn't drag it down, so it describes how
+    loud the *speech* is however many pauses there are. mean_db / max_db come from volumedetect.
+    """
+    chain = "volumedetect,ebur128=framelog=quiet"
+    af = f"{audio_filter},{chain}" if audio_filter else chain
+    proc = subprocess.run([ffmpeg_exe(), "-nostdin", "-hide_banner", *_audio_window(src, start, end), "-af", af,
+                           "-f", "null", "-"], capture_output=True, text=True)
+    mean = re.search(r"mean_volume:\s*(-?[\d.]+|-inf) dB", proc.stderr)
+    peak = re.search(r"max_volume:\s*(-?[\d.]+|-inf) dB", proc.stderr)
+    integrated = re.findall(r"I:\s*(-?[\d.]+|-inf) LUFS", proc.stderr)
+    if proc.returncode != 0 or not mean:
+        raise FFmpegError(f"could not measure loudness: {proc.stderr.strip()[-500:]}")
+    num = lambda v: -120.0 if v == "-inf" else float(v)
+    return {"mean_db": num(mean.group(1)), "max_db": num(peak.group(1)) if peak else 0.0,
+            "integrated_lufs": num(integrated[-1]) if integrated else num(mean.group(1))}
+
+
+def detect_silences(src: str, *, noise_db: float, min_duration: float, start: float | None = None,
+                    end: float | None = None, audio_filter: str | None = SPEECH_BAND) -> list[tuple[float, float]]:
+    """Silent stretches (source timeline seconds) quieter than noise_db for at least min_duration."""
+    af = f"silencedetect=noise={noise_db:.1f}dB:d={min_duration:.3f}"
+    if audio_filter:
+        af = f"{audio_filter},{af}"
+    proc = subprocess.run([ffmpeg_exe(), "-nostdin", "-hide_banner", *_audio_window(src, start, end), "-af", af,
+                           "-f", "null", "-"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise FFmpegError(f"silence detection failed: {proc.stderr.strip()[-500:]}")
+    offset = start or 0.0
+    window_end = (end - offset) if end is not None else float("inf")
+    silences, open_at = [], None
+    for m in re.finditer(r"silence_(start|end):\s*(-?[\d.]+)", proc.stderr):
+        t = max(0.0, float(m.group(2)))
+        if m.group(1) == "start":
+            open_at = t
+        elif open_at is not None:
+            silences.append((offset + open_at, offset + t))
+            open_at = None
+    if open_at is not None:  # silent until the end of the analysed window
+        total = window_end if window_end != float("inf") else probe_audio(src)["duration"] - offset
+        silences.append((offset + open_at, offset + total))
+    return silences
+
+
+def probe_streams(path: str | Path) -> dict:
+    """Codec details needed to re-encode without changing the look/sound: codec, pixel format, colour
+    metadata, rotation, frame rate, audio sample rate and channels."""
+    info = subprocess.run([ffmpeg_exe(), "-nostdin", "-hide_banner", "-i", str(path)],
+                          capture_output=True, text=True).stderr
+    out: dict = {"video_codec": None, "pix_fmt": None, "color_range": None, "color_space": None,
+                 "color_primaries": None, "color_trc": None, "rotation": 0, "sample_rate": None, "channels": None,
+                 "audio_codec": None}
+    v = re.search(r"Stream #\S+.*?Video:\s*(\w+)[^,]*,\s*(\w+)(?:\(([^)]*)\))?", info)
+    if v:
+        out["video_codec"], out["pix_fmt"] = v.group(1), v.group(2)
+        parts = [p.strip() for p in (v.group(3) or "").split(",")]
+        for p in parts:
+            if p in ("tv", "pc"):
+                out["color_range"] = p
+            elif "/" in p:  # colorspace/primaries/transfer
+                cs = [c if c != "unknown" else None for c in p.split("/")]
+                out["color_space"], out["color_primaries"], out["color_trc"] = (cs + [None, None])[:3]
+            elif p and p not in ("progressive", "top first", "bottom first"):
+                out["color_space"] = out["color_space"] or p
+    r = re.search(r"rotation of (-?[\d.]+) degrees", info)
+    if r:
+        out["rotation"] = float(r.group(1))
+    a = re.search(r"Stream #\S+.*?Audio:\s*(\w+)[^,]*,\s*(\d+) Hz,\s*([^,]+)", info)
+    if a:
+        out["audio_codec"], out["sample_rate"] = a.group(1), int(a.group(2))
+        layout = a.group(3).strip()
+        out["channels"] = {"mono": 1, "stereo": 2, "5.1": 6, "5.1(side)": 6, "7.1": 8}.get(layout) or \
+            (int(re.match(r"(\d+)", layout).group(1)) if re.match(r"\d+", layout) else 2)
+    return out
+
+
+def max_frame_gap(path: str | Path) -> float:
+    """Longest gap (seconds) between consecutive video frames, read from packet timestamps (no decoding).
+    Screen recordings and some VFR footage have multi-second gaps where the picture didn't change."""
+    proc = subprocess.run([ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
+                           "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"], capture_output=True, text=True)
+    tb = re.search(r"#tb 0:\s*(\d+)/(\d+)", proc.stdout)
+    if not tb:
+        return 0.0
+    scale = int(tb.group(1)) / int(tb.group(2))
+    pts = sorted(int(line.split(",")[2]) for line in proc.stdout.splitlines()
+                 if line and not line.startswith("#") and line.count(",") >= 5)
+    return max((b - a) * scale for a, b in zip(pts, pts[1:])) if len(pts) > 1 else 0.0
+
+
+def exact_fps(fps: float):
+    """The exact frame rate as a Fraction: 29.97 -> 30000/1001 (NTSC rates), 25 -> 25/1, otherwise the closest
+    small fraction. Probes report rounded rates; long videos need the exact one to keep frame times aligned."""
+    from fractions import Fraction
+
+    for base in (24, 30, 48, 60, 120, 240):
+        ntsc = Fraction(base * 1000, 1001)
+        if abs(fps - float(ntsc)) < 0.006:
+            return ntsc
+    return Fraction(fps).limit_denominator(1001)
 
 
 def even(n: float) -> int:

@@ -160,7 +160,8 @@ def test_skills_installer(tmp_path, monkeypatch):
 
     sr.install(["claude", "codex"])  # idempotent
     removed = sr.uninstall(["claude", "codex"])
-    assert len(removed) == 7 and not any(claude_skills.iterdir()) and own.exists()
+    assert len(removed) == 2 * len(sr.discover()) - 1  # every skill in both clients, minus the skipped one
+    assert not any(claude_skills.iterdir()) and own.exists()
 
 
 def test_guide_attached_to_first_tool_call_only(monkeypatch):
@@ -172,3 +173,31 @@ def test_guide_attached_to_first_tool_call_only(monkeypatch):
     text = lambda r: " ".join(getattr(c, "text", "") for c in (r.content if hasattr(r, "content") else r))
     assert "flowedits guide" in text(first) and "flowedits guide" not in text(second)
     json.loads(text(second))  # later results stay plain JSON
+
+
+def test_package_zips_for_claude_app(tmp_path):
+    import zipfile
+
+    from flowedits import skill_registry as sr
+
+    made = {p.name: p for p in sr.package(tmp_path / "zips")}
+    assert set(made) >= {"flowedits.zip", "split-video-into-clips.zip", "transcribe-video.zip"}
+    with zipfile.ZipFile(made["flowedits.zip"]) as zf:
+        assert sorted(zf.namelist()) == ["flowedits/SKILL.md", "flowedits/system_prompt.md"]
+        meta, _ = sr.parse_front_matter(zf.read("flowedits/SKILL.md").decode())
+        assert meta["name"] == "flowedits" and len(meta["description"]) <= 1024
+
+
+def test_every_tool_works_through_the_sdk_on_first_and_later_calls(monkeypatch, env):  # noqa: F811
+    """Regression: tools declared `-> str` used to fail inside the SDK when the guide was attached."""
+    from flowedits import server
+
+    video = env[1]
+    monkeypatch.setattr(server, "_guide_sent", False)
+    for _ in range(2):
+        for name, args in (("read_skill", {}), ("list_projects", {}), ("find_media", {"query": "zzz-none"}),
+                           ("probe_video", {"video_path": str(video)})):
+            result = asyncio.run(server.mcp.call_tool(name, args))
+            blocks = result.content if hasattr(result, "content") else result
+            assert not getattr(result, "is_error", False), (name, blocks)
+            json.loads(blocks[0].text)  # first block is always the tool's JSON

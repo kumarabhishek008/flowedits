@@ -18,7 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import Field
 
-from . import audio, clips, skill_registry
+from . import audio, clips, skill_registry, tighten
 from . import operations as ops
 from .jobs import JOBS, Job
 from .media import FFmpegError
@@ -88,15 +88,15 @@ def _with_guide(result):
     (not prepended) so a result's first content block is always its JSON.
     """
     global _guide_sent
+    result = result if isinstance(result, list) else [result]  # every tool returns content blocks
     with _guide_lock:
         if _guide_sent:
             return result
         _guide_sent = True
     guide = ("[flowedits guide: read before using more flowedits tools; shown once per session]\n\n"
              + skill_registry.instructions())
-    if isinstance(result, list):
-        return [*result, guide]
-    return f"{result}\n\n---\n{guide}"
+    # A separate content block, so the result's own first block stays parseable JSON.
+    return [*result, guide] if isinstance(result, list) else [result, guide]
 
 
 def _out(result: dict, media: bytes | Audio | None = None) -> list:
@@ -145,7 +145,7 @@ async def find_media(
     query: Annotated[str, Field(description='File name or part of it, e.g. "demo.mov", "Screen Recording", "logo".')],
     kind: Literal["video", "image", "any"] = "video",
     limit: Annotated[int, Field(ge=1, le=50)] = 10,
-) -> str:
+) -> list:
     """Use when a video/photo the user mentions can't be found or matches several files. Searches Desktop,
     Downloads, Movies, Documents, Pictures and home by name, newest first."""
 
@@ -163,7 +163,7 @@ async def find_media(
 
 
 @tool(RO)
-async def probe_video(video_path: Annotated[str, Field(description=f"The video. {PastedPath}")]) -> str:
+async def probe_video(video_path: Annotated[str, Field(description=f"The video. {PastedPath}")]) -> list:
     """Use to answer questions about a video (length, resolution, fps, frame count, audio) without opening it."""
     from .media import probe
 
@@ -228,6 +228,74 @@ async def extract_audio(
         return result, (Audio(data=data, format=fmt) if data else None)
 
     return await _job(f"audio:{media_path}", "extract_audio", work, wait_seconds)
+
+
+@tool(WRITE_FILES)
+async def analyze_cuts(
+    media_path: Annotated[str, Field(description=f"The video to tighten. {PastedPath}")],
+    min_pause_seconds: Annotated[float, Field(gt=0, le=10, description="Only silences longer than this become "
+                                                                       "cut candidates.")] = 0.6,
+    keep_padding_seconds: Annotated[float, Field(ge=0, le=2, description="Silence left on each side of a cut so "
+                                                                         "speech isn't clipped.")] = 0.15,
+    max_kept_pause_seconds: Annotated[float, Field(ge=0, le=3, description="A cut pause is shortened to this "
+                                                                           "length (not removed) so speech breathes.")] = 0.35,
+    detect_fumbles: Annotated[bool, Field(description="Find repeats, false starts, self-corrections and stutters.")] = True,
+    fumble_sensitivity: Annotated[
+        Literal["low", "normal", "high"],
+        Field(description="low = only obvious fumbles; high = also distant repeats and longer broken-off phrases."),
+    ] = "normal",
+    remove_fillers: Annotated[bool, Field(description='Cut "um", "uh", "erm", "hmm"; "like", "you know", "so" only '
+                                                      "when they stand alone between pauses.")] = True,
+    language: Annotated[str | None, Field(description='Spoken language ("en", "hi"...). Default: auto-detect.')] = None,
+    model: Annotated[
+        Literal["tiny", "base", "small", "medium", "large-v3", "turbo"],
+        Field(description="Speech-to-text model (word timestamps). small = good default; base = faster; medium = "
+                          "more accurate. Downloaded once on first use."),
+    ] = "small",
+    start_time: Annotated[TimeValue, Field(description="Only analyze from this time (12.5, \"1:05\").")] = None,
+    end_time: Annotated[TimeValue, Field(description="Only analyze up to this time.")] = None,
+    wait_seconds: WaitSeconds = WAIT,
+) -> list:
+    """Use FIRST when the user wants to remove pauses / silences / ums / fumbles / mistakes, tighten a video or
+    make jump cuts. Plans the cuts WITHOUT changing anything: returns a cut list (id, time, type, removed text and
+    context) and saves <name>_cutplan.json. You can't hear audio — decide from this list. Show it to the user,
+    then call apply_cuts."""
+    return await _job(f"cuts:{media_path}", "analyze_cuts", lambda job: tighten.analyze_cuts(
+        media_path, min_pause_seconds, keep_padding_seconds, max_kept_pause_seconds, detect_fumbles,
+        fumble_sensitivity, remove_fillers, language, model, start_time, end_time, job=job), wait_seconds)
+
+
+@tool(WRITE_FILES)
+async def apply_cuts(
+    plan_path: Annotated[str | None, Field(description="The plan_path returned by analyze_cuts.")] = None,
+    media_path: Annotated[str | None, Field(description=f"The video (its saved plan is used if there is one). "
+                                                        f"{PastedPath}")] = None,
+    exclude_cut_ids: Annotated[list[str], Field(description='Cuts to keep in the video, e.g. ["c3", "c7"].')] = [],
+    extra_cuts: Annotated[
+        list[list[float | str]] | list[str] | str,
+        Field(description='More ranges to remove, on the original timeline: [[65.2, 67.8]] or ["1:05.2-1:07.8"].'),
+    ] = [],
+    only_types: Annotated[
+        list[Literal["pause", "repeat", "false_start", "self_correction", "filler", "stutter"]] | None,
+        Field(description='Apply only these cut types, e.g. ["pause"].'),
+    ] = None,
+    audio_crossfade_ms: Annotated[float, Field(ge=0, le=200, description="Short audio fade at each join to prevent "
+                                                                         "clicks (0 = off).")] = 15,
+    output_path: Annotated[str | None, Field(description="Where to write. Default: <name>_tightened.<ext> next to "
+                                                         "the original.")] = None,
+    replace_original: Annotated[
+        bool,
+        Field(description="Overwrite the original video (only when the user asks). Keeps <name>.original.<ext>."),
+    ] = False,
+    quality: Annotated[Literal["draft", "standard", "high"], Field(description="Same as render_video.")] = "standard",
+    wait_seconds: WaitSeconds = WAIT,
+) -> list:
+    """Use after analyze_cuts (and the user's review) to render the tightened video: removes the planned cuts
+    minus exclude_cut_ids, plus extra_cuts. Frame-accurate, audio faded at every join, writes <name>_tightened.srt
+    for the new timeline and returns a map from original times to new times."""
+    return await _job(f"cuts:{plan_path or media_path}", "apply_cuts", lambda job: tighten.apply_cuts(
+        media_path, plan_path, exclude_cut_ids, extra_cuts, only_types, audio_crossfade_ms, output_path,
+        replace_original, quality, job=job), wait_seconds)
 
 
 @tool(EDIT)
@@ -302,7 +370,7 @@ async def set_edit_window(
     project_id: str,
     start_time: Annotated[TimeValue, Field(description='Window start (12.5, "12.5s", "0:12.5"). null = from 0.')] = None,
     end_time: Annotated[TimeValue, Field(description="Window end. null = to the end of the video.")] = None,
-) -> str:
+) -> list:
     """Use when the user limits changes to a time period after opening the video (or pass both null to clear).
     Frames outside the window are never modified."""
     _idle(project_id)
@@ -401,7 +469,7 @@ async def update_frame(
     frame_index: int,
     image_path: Annotated[str, Field(description="Edited full frame (resized to fit; transparent pixels keep the "
                                                  f"current frame). {PastedPath}")],
-) -> str:
+) -> list:
     """Use to replace one whole frame with an image you edited. Refused outside the edit window."""
     _idle(project_id)
     return json.dumps(await _run(ops.update_frame, project_id, frame_index, image_path), indent=1)
@@ -413,7 +481,7 @@ async def reset_frames(
     frame_indices: FrameSelection = None,
     start_time: StartTime = None,
     end_time: EndTime = None,
-) -> str:
+) -> list:
     """Use for undo: frames revert to the original (all edited frames when nothing is selected)."""
     _idle(project_id)
     return json.dumps(await _run(ops.reset_frames, project_id, frame_indices, start_time, end_time), indent=1)
@@ -463,7 +531,7 @@ async def list_frames(
     end_time: EndTime = None,
     only_with_target: bool = False,
     limit: Annotated[int, Field(ge=1, le=1000)] = 100,
-) -> str:
+) -> list:
     """Use for exact per-frame data: time, edit state, edit-window membership, target position (quad/bbox)."""
     return json.dumps(
         await _run(ops.list_frames, project_id, frame_indices, only_with_target, limit, start_time, end_time),
@@ -472,7 +540,7 @@ async def list_frames(
 
 
 @tool(RO)
-async def project_status(project_id: str) -> str:
+async def project_status(project_id: str) -> list:
     """Use to recall a project's state: source, edit window, target, recorded edits, outputs, running job."""
     status = await _run(ops.project_status, project_id)
     job = JOBS.running(project_id)
@@ -538,7 +606,7 @@ async def save_photos(
 async def read_skill(
     name: Annotated[str | None, Field(description="Skill name; omit to list all skills.")] = None,
     file: Annotated[str | None, Field(description="A resource file inside the skill (e.g. references/x.md).")] = None,
-) -> str:
+) -> list:
     """Use when a request matches one of the skills in the server instructions (or to list them): returns the
     skill's step-by-step instructions and its resource files."""
     return json.dumps(skill_registry.read_skill(name, file), indent=1)
@@ -554,7 +622,7 @@ async def job_status(job_id: str, wait_seconds: WaitSeconds = WAIT) -> list:
 
 
 @tool(EDIT)
-async def cancel_job(job_id: str) -> str:
+async def cancel_job(job_id: str) -> list:
     """Use when the user wants to stop a running render/detection. Partial output files are removed."""
     job = JOBS.get(job_id)
     job.cancel()
@@ -563,13 +631,13 @@ async def cancel_job(job_id: str) -> str:
 
 
 @tool(RO, name="list_projects")
-async def list_projects_tool() -> str:
+async def list_projects_tool() -> list:
     """Use to find earlier projects (most recent first) and running jobs."""
     return json.dumps({"projects": list_projects()[:50], "jobs": JOBS.list()[:20]}, indent=1)
 
 
 @tool(DESTRUCTIVE, name="delete_project")
-async def delete_project_tool(project_id: str) -> str:
+async def delete_project_tool(project_id: str) -> list:
     """Use only when the user asks to delete a project's working data. Never touches their videos/photos or
     rendered outputs."""
     _idle(project_id)
@@ -581,7 +649,7 @@ async def delete_project_tool(project_id: str) -> str:
 @mcp.prompt()
 def edit_image_in_video(
     video_path: str, target_image_path: str, instruction: str, start_time: str = "", end_time: str = ""
-) -> str:
+) -> list:
     """Replace/remove/change an image that appears in a video (or photo), optionally only during a time period."""
     window = ""
     if start_time or end_time:

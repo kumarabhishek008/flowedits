@@ -1,6 +1,6 @@
 ---
 name: flowedits
-description: Edit videos, photos and audio with the flowedits MCP server — replace, remove or blur a logo/object in every frame, edit only a time range, split a video into clips by time ranges, extract the voice and transcribe it. Use whenever the user wants to change, cut, split or transcribe a video, photo or audio file.
+description: Edit videos, photos and audio with the flowedits MCP server — replace, remove or blur a logo/object in every frame, edit only a time range, split a video into clips by time ranges, extract the voice and transcribe it, remove pauses and fumbles. Use whenever the user wants to change, cut, split or transcribe a video, photo or audio file.
 ---
 
 # flowedits
@@ -18,7 +18,8 @@ The short version:
 4. Produce the output: `render_video` or `save_photos`. If you get a `job_id`, keep calling
    `job_status` until it's done.
 
-For other tasks: `split_video(video_path, time_frames=[...])` cuts clips, and
-`extract_audio(media_path)` returns the speech as text.
+For other tasks: `split_video(video_path, time_frames=[...])` cuts clips,
+`extract_audio(media_path)` returns the speech as text, and `analyze_cuts` → `apply_cuts` removes pauses
+and fumbles.
 
 More task recipes are available as skills. Call `read_skill()` to list them.
