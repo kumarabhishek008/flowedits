@@ -42,7 +42,11 @@ destructive).
 | `open_photos` | The user wants to change a photo or a folder of photos (each photo is one frame) |
 | `locate_target` | Setting or changing the image to track, or retrying with another threshold/method |
 | `set_edit_window` | Limiting (or un-limiting) edits to a time period after opening |
-| `apply_to_target` | Changing the target in every frame at once: `replace` (an image, or a folder shown in sequence), `remove`, `blur`, `pixelate`, `fill`, `highlight` |
+| `apply_to_target` | Changing the target in every frame at once: `replace` (an image, or a folder shown in sequence), `replace_text` (new words drawn in the target's colors, no image needed), `recolor` (new ink color, shading kept), `remove`, `blur`, `pixelate`, `fill`, `highlight`. `match_lighting` makes a replacement follow the scene's brightness |
+| `adjust_frames` | Classic edits with OpenCV, no AI: brightness, contrast, exposure, gamma, saturation, hue, temperature/tint, B&W, sepia, invert, auto white balance, auto levels, clarity (CLAHE), denoise, sharpen, blur, pixelate, vignette, fade in/out. On all frames or a time range, the whole frame or a `region` (rect/ellipse, feathered) |
+| `add_captions` | Burning captions into the video: transcribes the speech itself (local Whisper, word timing), or uses an `.srt`, or fixed `text` for a title. Styled with real fonts (any script), outline or box, top/bottom/center, Reels-style `words_per_caption` |
+| `preview_text_design` / `list_fonts` | Designing captions and text: try a look on a real frame (records nothing) with a preset (`bold_pop`, `karaoke`, `highlight_box`, `word_by_word`, `neon`, `boxed`, `minimal`, `gradient`, `retro`, `typewriter`, `title`), any installed font by name, and gradient/outline/shadow/glow/box/highlight/animation/tilt. `"auto"` values come from OpenCV analysis of the video (calm vs busy areas, brightness, its color palette) |
+| `transform_output` | Crop, aspect ratio (e.g. `"9:16"`), rotate 90/180/270, flip, resize of the whole output, applied last when rendering |
 | `export_target_regions` / `import_target_regions` | Specific frames need different artwork on the target |
 | `export_frames` / `update_frame` | Editing whole frames by hand |
 | `reset_frames` | Undo |

@@ -10,6 +10,7 @@ import hashlib
 import os
 import shutil
 import threading
+import zlib
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -17,7 +18,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import edit, media, render
+from . import adjust, edit, media, render
 from .detect import TargetDetector, detect_parallel, detect_sequence, postprocess, scale_detection
 from .media import KEEP_CONTAINERS, QUALITY
 from .paths import backup_path, clean_path, replace_with_backup, resolve_media_path, tmp_beside, unique_beside
@@ -34,7 +35,7 @@ from .workspace import (
     parse_time,
 )
 
-OPERATIONS = ("replace", "remove", "blur", "pixelate", "fill", "highlight")
+OPERATIONS = ("replace", "replace_text", "recolor", "remove", "blur", "pixelate", "fill", "highlight")
 DETECT_MAX_WIDTH = 1280      # detection runs on frames downscaled to this width; quads are scaled back
 PARALLEL_MIN_FRAMES = 600    # below this one thread is fast enough
 STRIDE_MIN_FRAMES = 900      # below this every frame gets a full search when the target is lost
@@ -425,7 +426,7 @@ def set_edit_window(project_id: str, start_time=None, end_time=None) -> dict:
 
 def _preview(project: Project, frames: list[int]) -> bytes:
     i = frames[len(frames) // 2]
-    return _encode(render.frame(project, i))
+    return _encode(render.output_frame(project, i))
 
 
 def apply_to_target(
@@ -443,6 +444,12 @@ def apply_to_target(
     base: str = "original",
     start_time=None,
     end_time=None,
+    text: str | None = None,
+    text_color: str | None = None,
+    background_color: str | None = None,
+    match_lighting: bool = False,
+    font: str | None = None,
+    design: dict | None = None,
 ) -> tuple[dict, bytes | None]:
     project = load_project(project_id)
     if operation not in OPERATIONS:
@@ -459,7 +466,30 @@ def apply_to_target(
         raise _no_frames_error(project, "contain the target")
 
     op: dict = {"op": operation, "params": {"feather": feather, "padding": padding}}
-    if operation == "replace":
+    target_img = load_image_bgra(project.manifest["target"]["path"]) if operation in (
+        "replace", "replace_text", "recolor") else None
+    if operation == "replace_text":
+        # The replacement is drawn here, in the target's own colors: no generated image needed.
+        from . import text as text_mod
+
+        if not text or not text.strip():
+            raise ProjectError("replace_text needs text (the words to show on the target)")
+        op_id = project.manifest.get("next_op_id", 1)
+        made = text_mod.replacement_from_text(
+            text.strip(), target_img, text_mod.parse_color(text_color) if text_color else None,
+            text_mod.parse_color(background_color) if background_color else None, font, design)
+        op["op"] = "replace"
+        op["images"] = [project.store_asset(made, f"op{op_id}_text.png")]
+        op["per_image"] = len(frames)
+        op["order"] = format_ranges(frames)
+        op["params"].update(fit="stretch", opacity=opacity)
+        op["source"] = f"text: {text.strip()}"
+    elif operation == "recolor":
+        from . import text as text_mod
+
+        bg, fg = text_mod.dominant_colors(target_img[:, :, :3], target_img[:, :, 3])
+        op["params"].update(bg=[int(v) for v in bg], fg=[int(v) for v in fg], color=list(_parse_color(fill_color)))
+    elif operation == "replace":
         if not replacement_path:
             raise ProjectError("replace needs replacement_path (an image file, or a folder of images)")
         p = resolve_media_path(replacement_path, "image", allow_dir=True)
@@ -472,6 +502,9 @@ def apply_to_target(
         op["order"] = format_ranges(frames)
         op["params"].update(fit=fit, opacity=opacity)
         op["source"] = str(p)
+    if op["op"] == "replace" and match_lighting:
+        op["params"]["match_lighting"] = True
+        op["params"]["reference_luma"] = round(float(cv2.cvtColor(target_img[:, :, :3], cv2.COLOR_BGR2GRAY).mean()), 2)
     elif operation in ("blur", "pixelate"):
         op["params"]["strength"] = strength
     elif operation == "fill":
@@ -487,6 +520,7 @@ def apply_to_target(
         "frames_edited": len(frames),
         "frame_ranges": format_ranges(frames),
         "replacement_images": len(op.get("images", [])) or None,
+        "generated_replacement": str(project.assets_dir / op["images"][0]) if operation == "replace_text" else None,
         "next_steps": ("Recorded instantly; frames are rendered when you finish. Check the preview or "
                        "contact_sheet(only_edited=True), then call "
                        + ("save_photos." if project.is_photos else "render_video.")),
@@ -495,6 +529,361 @@ def apply_to_target(
         result["time_range"] = [round(project.frame_time(frames[0]), 3),
                                 round(project.frame_time(frames[-1]) + 1 / project.fps, 3)]
     return result, _preview(project, frames)
+
+
+ADJUST_SAMPLES = 9  # frames measured once for auto_white_balance / auto_levels
+SLOW_DENOISE_FRAMES = 600
+
+
+def adjust_frames(
+    project_id: str,
+    adjustments: dict,
+    frame_indices=None,
+    start_time=None,
+    end_time=None,
+    region=None,
+    region_shape: str = "rect",
+    feather: int = 0,
+    base: str = "replace_adjustments",
+) -> tuple[dict, bytes | None]:
+    """Record OpenCV color/tone/detail/effect adjustments on the selected frames (no AI involved)."""
+    project = load_project(project_id)
+    try:
+        params = adjust.normalize(adjustments)
+    except adjust.AdjustError as exc:
+        raise ProjectError(str(exc)) from None
+    if not params:
+        raise ProjectError("no adjustment given; set at least one value (e.g. brightness=15, saturation=20)")
+    if region_shape not in ("rect", "ellipse"):
+        raise ProjectError("region_shape must be 'rect' or 'ellipse'")
+    if base not in ("replace_adjustments", "current", "original"):
+        raise ProjectError("base must be 'replace_adjustments', 'current' or 'original'")
+    frames = _select(project, frame_indices, start_time, end_time, editing=True)
+    if not frames:
+        raise _no_frames_error(project, "to adjust")
+    region_list = [float(v) for v in region] if region is not None else None
+    if region_list is not None:
+        try:
+            for i in {frames[0], frames[-1]}:
+                adjust.region_rect(region_list, *project.frame_size(i))
+        except adjust.AdjustError as exc:
+            raise ProjectError(str(exc)) from None
+
+    op: dict = {"op": "adjust", "params": params, "span": [frames[0], frames[-1]]}
+    if region_list is not None:
+        op.update(region=region_list, region_shape=region_shape, feather=int(feather))
+    if params.get("auto_white_balance") or params.get("auto_levels"):
+        picks = sorted({frames[int(round(k))] for k in np.linspace(0, len(frames) - 1, min(ADJUST_SAMPLES, len(frames)))})
+        samples = []
+        for i, img in render.frames(project, picks, edited=(base != "original")):
+            if region_list is not None:
+                x, y, w, h = adjust.region_rect(region_list, img.shape[1], img.shape[0])
+                img = img[y:y + h, x:x + w]
+            samples.append(img)
+        op["measured"] = adjust.measure(samples, params)
+
+    if base == "original":
+        project.remove_frames(frames)
+    elif base == "replace_adjustments":
+        # Re-running with new values replaces earlier adjustments of the same area instead of stacking.
+        same_area = op.get("region")
+        project.remove_frames(frames, only=lambda o: o["op"] == "adjust" and o.get("region") == same_area)
+    project.add_op(op, frames)
+    project.log("adjust_frames", frames=len(frames), adjustments=sorted(params))
+    project.save()
+
+    result: dict = {
+        "adjustments": params,
+        "frames_adjusted": len(frames),
+        "frame_ranges": format_ranges(frames),
+        "next_steps": ("Recorded instantly; check the preview (or contact_sheet(only_edited=True)). Call again with "
+                       "other values to change it, reset_frames to undo, then "
+                       + ("save_photos." if project.is_photos else "render_video.")),
+    }
+    if op.get("measured"):
+        result["measured"] = op["measured"]
+    if region_list is not None:
+        result["region"] = {"rect": region_list, "shape": region_shape, "feather": int(feather)}
+    if not project.is_photos:
+        result["time_range"] = [round(project.frame_time(frames[0]), 3),
+                                round(project.frame_time(frames[-1]) + 1 / project.fps, 3)]
+        if "denoise" in params and len(frames) > SLOW_DENOISE_FRAMES:
+            result["warning"] = ("denoise is slow (about 0.2-1 s per 1080p frame); rendering this many frames will "
+                                 "take a while. Consider limiting it with start_time/end_time or a region.")
+    return result, _preview(project, frames)
+
+
+def transform_output(
+    project_id: str,
+    crop=None,
+    aspect_ratio=None,
+    rotate: int = 0,
+    flip: str = "none",
+    width: int | None = None,
+    height: int | None = None,
+    reset: bool = False,
+) -> tuple[dict, bytes | None]:
+    """Crop / change aspect / rotate / flip / resize the whole output (applied last when rendering)."""
+    project = load_project(project_id)
+    if reset:
+        project.manifest.pop("transform", None)
+        project.log("transform_output", reset=True)
+        project.save()
+        return {"transform": None, "note": "Output transform removed; frames keep their original size."}, None
+    if rotate not in (0, 90, 180, 270):
+        raise ProjectError("rotate must be 0, 90, 180 or 270 (degrees clockwise)")
+    if flip not in ("none", "horizontal", "vertical", "both"):
+        raise ProjectError("flip must be none, horizontal, vertical or both")
+    for name, v in (("width", width), ("height", height)):
+        if v is not None and not 16 <= int(v) <= 8192:
+            raise ProjectError(f"{name} must be between 16 and 8192 pixels")
+    t: dict = {}
+    try:
+        if crop is not None:
+            t["crop"] = [float(v) for v in crop]
+            adjust.region_rect(t["crop"], *project.frame_size(0))
+        if aspect_ratio:
+            t["aspect_ratio"] = adjust.parse_aspect(aspect_ratio)
+    except adjust.AdjustError as exc:
+        raise ProjectError(str(exc)) from None
+    if rotate:
+        t["rotate"] = int(rotate)
+    if flip != "none":
+        t["flip"] = flip
+    if width:
+        t["width"] = int(width)
+    if height:
+        t["height"] = int(height)
+    if not t:
+        raise ProjectError("nothing to change; pass crop, aspect_ratio, rotate, flip, width/height (or reset=true)")
+    project.manifest["transform"] = t
+    project.log("transform_output", **{k: v for k, v in t.items()})
+    project.save()
+
+    w, h = project.frame_size(0)
+    result = {
+        "transform": t,
+        "input_size": [w, h],
+        "output_size": list(adjust.output_size(t, w, h, even=not project.is_photos)),
+        "note": ("Applies to the whole output when rendering/saving, after all other edits. Frame coordinates for "
+                 "other tools (regions, update_frame) stay in the ORIGINAL frame. Calling again replaces it."),
+    }
+    if project.is_photos and project.frame_count > 1:
+        result["note"] += " With photos of different sizes, give crop in fractions (0-1) or use aspect_ratio."
+    return result, _encode(render.output_frame(project, project.frame_count // 2))
+
+
+DESIGN_SAMPLES = 6
+
+
+def _design_samples(project: Project, frames: list[int]) -> list[np.ndarray]:
+    """A few frames as they will be output (edits + transform, without captions), for design analysis."""
+    if not frames:
+        frames = list(range(project.frame_count))
+    picks = sorted({frames[int(round(k))] for k in np.linspace(0, len(frames) - 1, min(DESIGN_SAMPLES, len(frames)))})
+    t = project.manifest.get("transform")
+    return [adjust.transform(img, t, even=not project.is_photos) for _, img in render.frames(project, picks)]
+
+
+def _design_summary(style: dict) -> dict:
+    from . import text as text_mod
+
+    out = {k: v for k, v in style.items() if v is not None and k != "fonts"
+           and (k in ("preset", "font", "color", "position") or v != text_mod.DEFAULT_STYLE.get(k))}
+    path, index = text_mod.find_font("Ag", style.get("font"), style.get("fonts", ()))
+    if path:
+        out["font_used"] = next((f["name"] for f in text_mod.font_index() if f["path"] == path and f["index"] == index),
+                                Path(path).stem)
+    return out
+
+
+def preview_text_design(project_id: str, style: dict | None = None, text_value: str | None = None,
+                        frame_index: int | None = None, time=None) -> tuple[dict, bytes]:
+    """Show a caption design on a real frame without recording anything (for trying designs quickly)."""
+    import json as _json
+
+    from . import text as text_mod
+
+    project = load_project(project_id)
+    style = dict(style or {})
+    st = text_mod.build_style(style.pop("preset", None), **style)
+    if frame_index is not None:
+        i = project.check_index(frame_index)
+    elif time is not None and not project.is_photos:
+        frames = project.frames_between(parse_time(time), None)
+        if not frames:
+            raise ProjectError(f"time {time} is past the end of the video")
+        i = frames[0]
+    else:
+        existing = sorted(render.caption_index(project))
+        i = existing[len(existing) // 2] if existing else project.frame_count // 2
+    if not text_value:
+        current = render.caption_index(project).get(i)
+        text_value = current[0]["text"] if current else "Your caption looks like this"
+    analysis = text_mod.analyze_frames(_design_samples(project, [i]))
+    st = text_mod.resolve_auto(st, analysis)
+
+    base = adjust.transform(render.frame(project, i), project.manifest.get("transform"), even=not project.is_photos)
+    entry = {"text": text_value, "style": st, "start": 0.0, "end": 4.0,
+             "style_id": zlib.crc32(_json.dumps(st, sort_keys=True).encode())}
+    entry["words"] = text_mod.estimate_words(entry)
+    # Show the finished state: animation done, the 2nd word highlighted / revealed.
+    word = entry["words"][min(1, len(entry["words"]) - 1)] if entry["words"] else {"start": 1.0}
+    t = word["start"] + 0.01
+    entry["start"] = t - 10.0
+    img = text_mod.draw_captions({}, base, [entry], t)
+    result = {
+        "frame_index": i,
+        "text": text_value,
+        "design": _design_summary(st),
+        "analysis": analysis,
+        "note": ("Nothing was recorded. Adjust the design and preview again, then pass the same values to "
+                 "add_captions. Highlight/word-by-word show the 2nd word as the one being spoken."),
+    }
+    return result, _encode(img, max_width=1280)
+
+
+def add_captions(
+    project_id: str,
+    subtitles_path: str | None = None,
+    text_value: str | None = None,
+    start_time=None,
+    end_time=None,
+    frame_indices=None,
+    words_per_caption: int | None = None,
+    max_chars: int = 42,
+    model: str = "base",
+    language: str | None = None,
+    style: dict | None = None,
+    mode: str = "replace",
+    job=None,
+) -> tuple[dict, bytes | None]:
+    """Burn captions (from speech, an .srt, or given text) into the output. No AI: Whisper + OpenCV/Pillow."""
+    import json as _json
+    import tempfile
+
+    from . import audio as audio_mod
+    from . import text as text_mod
+
+    project = load_project(project_id)
+    if mode not in ("replace", "append", "clear"):
+        raise ProjectError("mode must be replace, append or clear")
+    if mode == "clear":
+        removed = len((project.manifest.pop("captions", None) or {}).get("entries", []))
+        project.log("add_captions", cleared=removed)
+        project.save()
+        return {"captions_removed": removed}, None
+    style = dict(style or {})
+    st = text_mod.build_style(style.pop("preset", None), **style)
+
+    start, end = parse_time(start_time), parse_time(end_time)
+    source = "text"
+    transcript_info: dict = {}
+    if text_value:
+        if project.is_photos:
+            frames = parse_indices(frame_indices, project.frame_count)
+            entries = [{"text": text_value, "frames": format_ranges(frames)}]
+        else:
+            lo, hi = project.time_span()
+            entries = [{"text": text_value, "start": start if start is not None else lo,
+                        "end": end if end is not None else hi}]
+    elif project.is_photos:
+        raise ProjectError("photos have no speech; pass text to write on them")
+    elif subtitles_path:
+        source = "subtitles"
+        entries = text_mod.parse_srt(resolve_media_path(subtitles_path, "subtitles"))
+        if not entries:
+            raise ProjectError(f"no captions found in {subtitles_path} (expected .srt format)")
+    else:
+        source = "speech"
+        src_info = project.manifest["source"]
+        if not src_info.get("has_audio"):
+            raise ProjectError("this video has no audio to transcribe; pass subtitles_path or text instead")
+        lo, hi = project.time_span()
+        a, b = max(lo, start or lo), min(hi, end if end is not None else hi)
+        if b <= a:
+            raise ProjectError("start_time/end_time select no part of the video")
+        if job:
+            job.update(0.02, "extracting speech")
+        with tempfile.TemporaryDirectory(prefix="flowedits-cap-") as tmp:
+            wav = Path(tmp) / "speech.wav"
+            media.run_ffmpeg(media.audio_args(src_info["path"], wav, start=a, end=b, voice_only=False,
+                                              mono_16k=True))
+            heard = audio_mod.transcribe(wav, model, language, a, b - a, job=job, lo=0.05, hi=0.95,
+                                         word_timestamps=True)
+        entries = text_mod.group_words(heard["segments"], words_per_caption, max_chars)
+        transcript_info = {"language": heard["language"], "model": f"whisper-{model}"}
+        if not entries:
+            raise ProjectError("no speech detected in the selected part of the video")
+
+    # Times -> frames (frames are what rendering looks up).
+    kept = []
+    for e in entries:
+        if "frames" not in e:
+            if start is not None and e["end"] <= start or end is not None and e["start"] >= end:
+                continue
+            # A frame shows the caption that is on screen at the frame's own time, so back-to-back
+            # captions never share a frame (the overlap test would put both on the boundary frame).
+            frames = [i for i in project.frames_between(e["start"], e["end"])
+                      if e["start"] - 1e-6 <= project.frame_time(i) < e["end"] - 1e-6] \
+                or project.frames_between(e["start"], None)[1:2] or project.frames_between(e["start"], e["end"])[-1:]
+            if not frames:
+                continue
+            e["frames"] = format_ranges(frames)
+        if "start" in e and "words" not in e:
+            e["words"] = text_mod.estimate_words(e)  # lets .srt/text captions highlight and reveal words too
+        kept.append(e)
+    if not kept:
+        raise ProjectError("no captions fall inside the video's time span")
+
+    # "auto" design values come from OpenCV analysis of the frames the captions cover.
+    analysis = None
+    if any(st.get(k) == "auto" for k in text_mod.AUTO_KEYS):
+        covered = sorted({i for e in kept for i in parse_indices(e["frames"], project.frame_count)})
+        analysis = text_mod.analyze_frames(_design_samples(project, covered))
+        st = text_mod.resolve_auto(st, analysis)
+    style_id = zlib.crc32(_json.dumps(st, sort_keys=True).encode())
+    for e in kept:
+        e["style"], e["style_id"] = st, style_id
+
+    old = project.manifest.get("captions") or {}
+    all_entries = (old.get("entries", []) if mode == "append" else []) + kept
+    project.manifest["captions"] = {"entries": all_entries}
+    project._cache.pop("caption_index", None)
+
+    srt_path = None
+    if source == "speech":
+        user_video = _user_video_path(project)
+        srt_path = unique_beside(user_video, "_captions", ".srt", ours=project.manifest.get("outputs", []),
+                                 fallback=project.output_dir)
+        srt_path.write_text("".join(
+            f"{n}\n{audio_mod._srt_time(e['start'])} --> {audio_mod._srt_time(e['end'])}\n{e['text']}\n\n"
+            for n, e in enumerate(kept, 1)))
+        project.manifest.setdefault("outputs", []).append(str(srt_path))
+    project.log("add_captions", source=source, captions=len(kept), mode=mode)
+    project.save()
+
+    shown = [{k: e[k] for k in ("start", "end", "text") if k in e} for e in kept]
+    result: dict = {
+        "source": source,
+        "captions_added": len(kept),
+        "captions_total": len(all_entries),
+        "captions": shown[:200],
+        "design": _design_summary(st),
+        **transcript_info,
+        "next_steps": ("Recorded; check the preview. To fix wording, edit the .srt and call again with "
+                       "subtitles_path; to restyle, call again with the same source and new style. Then "
+                       + ("save_photos." if project.is_photos else "render_video.")),
+    }
+    if analysis:
+        result["analysis"] = analysis
+    if srt_path:
+        result["subtitles_path"] = str(srt_path)
+    if len(shown) > 200:
+        result["captions_truncated"] = f"{len(shown)} captions; all are in the .srt"
+    first = parse_indices(kept[0]["frames"], project.frame_count)
+    preview_frame = first[len(first) // 2]
+    return result, _encode(render.output_frame(project, preview_frame))
 
 
 def export_target_regions(project_id: str, frame_indices=None, base: str = "original", start_time=None,
@@ -606,9 +995,14 @@ def reset_frames(project_id: str, frame_indices=None, start_time=None, end_time=
     indices = _select(project, frame_indices, start_time, end_time, editing=False) if selective else \
         project.edited_indices()
     removed = project.remove_frames(indices)
+    result: dict = {"frames_reverted": removed}
+    if not selective and project.manifest.pop("transform", None):
+        result["output_transform_removed"] = True
+    if not selective and project.manifest.pop("captions", None):
+        result["captions_removed"] = True
     project.log("reset_frames", frames=removed)
     project.save()
-    return {"frames_reverted": removed}
+    return result
 
 
 # ---- inspection ------------------------------------------------------------
@@ -649,6 +1043,11 @@ def project_status(project_id: str) -> dict:
         status["fps"] = project.fps
         status["time_span"] = [round(t, 3) for t in project.time_span()]
         status["frame_size"] = [project.width, project.height]
+    if m.get("transform"):
+        w, h = project.frame_size(0)
+        status["output_transform"] = {**m["transform"],
+                                      "output_size": list(adjust.output_size(m["transform"], w, h,
+                                                                             even=not project.is_photos))}
     if m.get("target"):
         status["target"] = target_summary(project)
     return status
@@ -675,7 +1074,12 @@ def view_frame(project_id: str, frame_index: int, edited: bool = True, annotate:
     det = project.detection(i)
     if annotate and det:
         img = edit.annotate(img, det["quad"], f"score {det['score']:.2f}")
-    return {**frame_info(project, i), "saved_to": str(path)}, _encode(img, max_width=max_width)
+    info = {**frame_info(project, i), "saved_to": str(path)}
+    if edited and render.has_output_layer(project, i):
+        img = render.finish(project, img, i)
+        info["note"] = ("Shown with the output transform/captions; saved_to is the frame without them "
+                        "(for update_frame).")
+    return info, _encode(img, max_width=max_width)
 
 
 def export_frames(project_id: str, frame_indices=None, start_time=None, end_time=None, edited: bool = True,
@@ -708,7 +1112,7 @@ def contact_sheet(project_id: str, count: int = 12, frame_indices=None, only_wit
     if only_with_target:
         idx = [i for i in idx if project.detection(i)]
     if only_edited:
-        edited_set = project.edited_set()
+        edited_set = project.edited_set() | set(render.caption_index(project))
         idx = [i for i in idx if i in edited_set]
     if not idx:
         raise ProjectError("no frames match the selection")
@@ -719,6 +1123,8 @@ def contact_sheet(project_id: str, count: int = 12, frame_indices=None, only_wit
         det = project.detection(i)
         if annotate and det:
             img = edit.annotate(img, det["quad"])
+        if edited:
+            img = render.finish(project, img, i)
         label = f"#{i}" if project.is_photos else f"#{i} {project.frame_time(i):.1f}s"
         tiles.append((img, label + (" *" if project.is_edited(i) else "")))
     sheet = edit.contact_sheet(tiles, columns=columns)
@@ -770,9 +1176,11 @@ def assemble(project_id: str, output_path: str | None = None, keep_audio: bool =
     with_audio = keep_audio and src_info.get("has_audio")
     edited = project.edited_set() if use_edited else set()
     w, h = project.width, project.height
+    transform = project.manifest.get("transform") if use_edited else None
+    out_size = adjust.output_size(transform, w, h, even=True)
     progress = _Progress(job, project.frame_count, "rendering")
     encoder = media.Encoder(
-        tmp, size=(w, h), fps=project.fps,
+        tmp, size=out_size, fps=project.fps,
         audio_source=src_info["path"] if with_audio else None,
         audio_start=project.start or None,
         audio_duration=project.frame_count / project.fps,
@@ -794,8 +1202,12 @@ def assemble(project_id: str, output_path: str | None = None, keep_audio: bool =
 
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
+            captioned = set(render.caption_index(project)) if use_edited else set()
             for i, raw in enumerate(project.source.stream_raw()):
-                if i in edited:
+                if transform or i in captioned:  # output layers: size/orientation change, captions
+                    frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+                    pending.append(pool.submit(_render_output, project, i, frame, i in edited))
+                elif i in edited:
                     frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
                     pending.append(pool.submit(render.render, project, i, frame))
                 else:
@@ -837,6 +1249,10 @@ def assemble(project_id: str, output_path: str | None = None, keep_audio: bool =
     return result
 
 
+def _render_output(project: Project, i: int, frame: np.ndarray, edited: bool) -> np.ndarray:
+    return render.finish(project, render.render(project, i, frame) if edited else frame, i)
+
+
 def _write_image(img: np.ndarray, dest: Path) -> None:
     """Write via a temp file in the same folder so a failure never leaves a half-written photo."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -856,9 +1272,11 @@ def save_photos(project_id: str, output_path: str | None = None, replace_origina
         raise ProjectError("pass either output_path or replace_original, not both")
     photos = project.manifest["photos"]
     edited = project.edited_set()
-    targets = [i for i in parse_indices(frame_indices, project.frame_count) if i in edited]
+    targets = [i for i in parse_indices(frame_indices, project.frame_count)
+               if i in edited or render.has_output_layer(project, i)]
     if not targets:
-        raise ProjectError("no edited photos to save; edit them first (apply_to_target, update_frame, ...)")
+        raise ProjectError("no edited photos to save; edit them first (adjust_frames, apply_to_target, "
+                           "transform_output, update_frame, ...)")
 
     out_file = out_dir = None
     if output_path:
@@ -883,7 +1301,7 @@ def save_photos(project_id: str, output_path: str | None = None, replace_origina
             dest = out_file
         else:
             dest = _edited_beside(project, orig, ext, out_dir)
-        _write_image(render.frame(project, i), dest)
+        _write_image(render.output_frame(project, i), dest)
         saved.append({"frame_index": i, "original": str(orig), "saved_to": str(dest)})
         progress.tick()
 
@@ -891,7 +1309,7 @@ def save_photos(project_id: str, output_path: str | None = None, replace_origina
     outputs.extend(s["saved_to"] for s in saved if s["saved_to"] not in outputs)
     project.log("save_photos", photos=len(saved), replace_original=replace_original)
     project.save()
-    result = {"saved": saved, "unedited_photos_skipped": project.frame_count - len(edited)}
+    result = {"saved": saved, "unedited_photos_skipped": project.frame_count - len(targets)}
     if backups:
         result["original_backups"] = backups
     return result

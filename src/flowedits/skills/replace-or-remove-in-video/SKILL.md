@@ -14,11 +14,16 @@ description: Replace, remove, blur or recolor a logo, watermark, sign, poster or
      `method="features"` for tilted, rotated or moving-camera shots.
    - The wrong thing is outlined: ask the user for a tighter crop of the target.
 3. **Apply the edit once.** It's recorded for every frame where the target appears:
-   - replace: create ONE image (see [references/replacement-images.md](references/replacement-images.md)),
+   - new words on a sign/logo/label: `apply_to_target(operation="replace_text", text="NEW TEXT")`. The
+     server draws it in the target's own colors (override with `text_color` / `background_color`), so
+     no image needs to be created
+   - new color: `apply_to_target(operation="recolor", fill_color="#E53935")`; shading is kept
+   - replace with a picture: create ONE image (see [references/replacement-images.md](references/replacement-images.md)),
      then `apply_to_target(operation="replace", replacement_path=...)`
    - remove: `apply_to_target(operation="remove")`
    - hide: `operation="blur"` or `"pixelate"`
    - solid color: `operation="fill"` with `fill_color`
+   - lighting changes during the shot: add `match_lighting=true` to `replace` / `replace_text`
 4. **Verify** with `contact_sheet(only_edited=true)`. To adjust, call `apply_to_target` again; it
    replaces the earlier edit on those frames.
 5. **Produce the output** with `render_video` (or `save_photos`), then poll `job_status`. Tell the user

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import Iterator
 
+import cv2
 import numpy as np
 
-from . import edit
+from . import adjust, edit, text
 from .workspace import Project, parse_indices
 
-TARGET_OPS = {"replace", "remove", "blur", "pixelate", "fill", "highlight", "paste_region"}
+TARGET_OPS = {"replace", "remove", "blur", "pixelate", "fill", "highlight", "paste_region", "recolor"}
 
 
 def _sequence_position(project: Project, op: dict, i: int) -> int:
@@ -31,6 +32,8 @@ def apply_op(project: Project, op: dict, frame: np.ndarray, i: int) -> np.ndarra
 
             img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
         return edit._composite(frame, img[:, :, :3], img[:, :, 3] / 255.0)
+    if kind == "adjust":
+        return _adjust(project, op, frame, i)
 
     det = project.detection(i)
     if kind in TARGET_OPS and det is None:
@@ -43,8 +46,21 @@ def apply_op(project: Project, op: dict, frame: np.ndarray, i: int) -> np.ndarra
         images = op["images"]
         n = _sequence_position(project, op, i)
         img = project.asset(images[(n // max(1, op.get("per_image", 1))) % len(images)])
-        return edit.on_region(frame, quad, pad + feather + 48, lambda roi, q: edit.replace(
-            roi, q, img, fit=p.get("fit", "cover"), feather=feather, padding=pad, opacity=p.get("opacity", 1.0)))
+
+        def do_replace(roi, q):
+            rep = img
+            if p.get("match_lighting") and p.get("reference_luma"):
+                gain = edit.match_gain(roi, q, p["reference_luma"])
+                if abs(gain - 1.0) > 0.02:
+                    rep = img.copy()
+                    rep[:, :, :3] = cv2.convertScaleAbs(img[:, :, :3], alpha=gain)
+            return edit.replace(roi, q, rep, fit=p.get("fit", "cover"), feather=feather, padding=pad,
+                                opacity=p.get("opacity", 1.0))
+
+        return edit.on_region(frame, quad, pad + feather + 48, do_replace)
+    if kind == "recolor":
+        return edit.on_region(frame, quad, pad + feather + 4, lambda roi, q: edit.recolor(
+            roi, q, p["bg"], p["fg"], p["color"], padding=pad, feather=feather))
     if kind == "remove":
         return edit.on_region(frame, quad, pad + 48, lambda roi, q: edit.remove(roi, q, padding=pad))
     if kind == "blur":
@@ -63,6 +79,63 @@ def apply_op(project: Project, op: dict, frame: np.ndarray, i: int) -> np.ndarra
         img = project.asset(op["images"][str(i)])
         return edit.on_region(frame, pq, feather + 4, lambda roi, q: edit.warp_onto(roi, q, img, feather=feather))
     raise ValueError(f"unknown edit operation {kind!r}")
+
+
+def _fade(project: Project, op: dict, i: int) -> float:
+    """Brightness factor for fade_in/fade_out, measured from the first/last frame of the op's span."""
+    p = op["params"]
+    if project.is_photos or not ("fade_in_seconds" in p or "fade_out_seconds" in p):
+        return 1.0
+    first, last = op["span"]
+    k = 1.0
+    if p.get("fade_in_seconds"):
+        k = min(k, (i - first + 1) / (p["fade_in_seconds"] * project.fps))
+    if p.get("fade_out_seconds"):
+        k = min(k, (last - i + 1) / (p["fade_out_seconds"] * project.fps))
+    return max(0.0, min(1.0, k))
+
+
+def _adjust(project: Project, op: dict, frame: np.ndarray, i: int) -> np.ndarray:
+    params = {**op["params"], **op.get("measured", {})}
+    fade = _fade(project, op, i)
+    if op.get("region"):
+        return adjust.apply_in_region(frame, params, op["region"], op.get("region_shape", "rect"),
+                                      op.get("feather", 0), fade)
+    return adjust.apply(frame, params, fade)
+
+
+def caption_index(project: Project) -> dict[int, list[dict]]:
+    """frame -> captions shown on it."""
+    if "caption_index" not in project._cache:
+        index: dict[int, list[dict]] = {}
+        for entry in (project.manifest.get("captions") or {}).get("entries", []):
+            for i in parse_indices(entry["frames"], project.frame_count):
+                index.setdefault(i, []).append(entry)
+        project._cache["caption_index"] = index
+    return project._cache["caption_index"]
+
+
+def has_output_layer(project: Project, i: int) -> bool:
+    """True when frame i is changed by the output transform or captions (not by the edit recipe)."""
+    return bool(project.manifest.get("transform")) or i in caption_index(project)
+
+
+def finish(project: Project, img: np.ndarray, i: int | None = None) -> np.ndarray:
+    """The last steps before writing: output transform (crop / rotate / flip / resize), then captions.
+
+    Captions are drawn after the transform, so they stay inside a 9:16 crop and keep their size.
+    """
+    out = adjust.transform(img, project.manifest.get("transform"), even=not project.is_photos)
+    entries = caption_index(project).get(i) if i is not None else None
+    if entries:
+        t = None if project.is_photos else project.frame_time(i)
+        out = text.draw_captions(project._cache, out, entries, t)
+    return out
+
+
+def output_frame(project: Project, i: int) -> np.ndarray:
+    """Frame i exactly as it will be written: edits, output transform, captions."""
+    return finish(project, frame(project, i), i)
 
 
 def render(project: Project, i: int, frame: np.ndarray) -> np.ndarray:

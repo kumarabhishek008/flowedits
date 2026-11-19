@@ -306,12 +306,18 @@ class Project:
         self._cache.pop("ops_index", None)
         return op
 
-    def remove_frames(self, frames) -> int:
-        """Drop every edit on these frames (they render as the original again). Returns frames affected."""
+    def remove_frames(self, frames, only=None) -> int:
+        """Drop every edit on these frames (they render as the original again). Returns frames affected.
+
+        With `only` (a predicate on an op), only the matching edits are dropped from those frames.
+        """
         drop = set(frames)
         affected = drop & self.edited_set()
         kept = []
         for op in self.ops:
+            if only is not None and not only(op):
+                kept.append(op)
+                continue
             left = [i for i in parse_indices(op["frames"], self.frame_count) if i not in drop]
             if left:
                 op["frames"] = format_ranges(left)

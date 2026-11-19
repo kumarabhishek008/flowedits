@@ -24,5 +24,10 @@ You can't listen to audio. `extract_audio` turns the speech into text you can re
    - `transcript_path` (.txt), `subtitles_path` (.srt) and `audio_path` (.mp3) are saved next to the
      original. Tell the user where.
 
+To put the captions **into the video** (burned in), don't build anything yourself: `open_video`, then
+`add_captions(project_id)` transcribes, times and draws them (or `subtitles_path=<the .srt>` to reuse a
+transcript you already have), then `render_video`. For a particular look, try it first with
+`preview_text_design` (presets like `bold_pop`, `karaoke`, `neon`, any installed font, `"auto"` colors).
+
 Only pass `include_audio=true` if the user's model accepts audio input. It attaches the audio file to
 the reply (up to 10 MB).

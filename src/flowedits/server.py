@@ -55,6 +55,55 @@ WaitSeconds = Annotated[
 ]
 
 
+Preset = Annotated[
+    Literal["classic", "bold_pop", "karaoke", "highlight_box", "word_by_word", "neon", "boxed", "minimal", "gradient",
+            "retro", "typewriter", "title"] | None,
+    Field(description="A ready-made look; any other parameter overrides it. bold_pop = big caps, thick outline, "
+                      "yellow spoken word, pop-in; karaoke = spoken word in color; highlight_box = box behind the "
+                      "spoken word; word_by_word = words appear as spoken; neon = glow; boxed = text on a dark box; "
+                      "minimal = soft shadow; gradient; retro = tilted, hard shadow; typewriter; title = big, "
+                      "centered, fades in."),
+]
+FontName = Annotated[str | None, Field(description='Any installed font by name ("Futura Bold", "Georgia", "Impact", '
+                                                   '"Avenir Next Heavy") or a .ttf/.otf path. See list_fonts.')]
+FontSize = Annotated[int | None, Field(ge=6, le=600, description="Pixels. Default: 6.5% of the output's shorter side.")]
+TextColor = Annotated[str | None, Field(description='Hex text color, or "auto" (readable on this video).')]
+HighlightColor = Annotated[str | None, Field(description='Hex color for the word being spoken, or "auto" (an accent '
+                                                         "taken from the video's own colors).")]
+Animation = Annotated[Literal["none", "fade", "pop", "slide_up", "word_by_word"] | None,
+                      Field(description="How each caption appears.")]
+Position = Annotated[
+    Literal["bottom", "top", "center", "auto"] | list[float] | None,
+    Field(description='bottom/top/center, "auto" (the calmer of top/bottom, measured on the video), or [x, y] '
+                      "center point as fractions of the frame."),
+]
+OutlineColor = Annotated[str | None, Field(description='Hex outline color, or "none".')]
+BoxColor = Annotated[str | None, Field(description='Hex color of a box behind the text, "auto" (only if the '
+                                                   'background is busy), or "none".')]
+Design = Annotated[
+    dict | None,
+    Field(description="Any other design keys (fractions are of the font size): font_scale, gradient "
+                      '["#hex","#hex"], gradient_direction vertical|horizontal, outline_width, shadow_color, '
+                      "shadow_offset [dx,dy], shadow_blur, shadow_opacity, glow_color, glow_radius, glow_strength, "
+                      "box_opacity, box_radius, box_padding, highlight_style text|box, align left|center|right, "
+                      "line_spacing, margin, max_width, animation_seconds, rotate (degrees), opacity."),
+]
+
+
+def _style(preset, font, font_size, color, highlight_color, animation, position, outline_color, box_color, uppercase,
+           design) -> dict:
+    """Explicit design parameters win over `design`, which wins over the preset; None = not given."""
+    style = dict(design or {})
+    for k, v in dict(font=font, font_size=font_size, color=color, highlight_color=highlight_color,
+                     animation=animation, position=position, outline_color=outline_color, box_color=box_color,
+                     uppercase=uppercase).items():
+        if v is not None:
+            style[k] = v
+    if preset:
+        style["preset"] = preset
+    return style
+
+
 def tool(annotations: ToolAnnotations, name: str | None = None):
     """Register a tool whose expected failures reach the model with their message.
 
@@ -384,9 +433,11 @@ async def set_edit_window(
 async def apply_to_target(
     project_id: str,
     operation: Annotated[
-        Literal["replace", "remove", "blur", "pixelate", "fill", "highlight"],
-        Field(description="replace: put replacement image on the target; remove: erase + fill from surroundings; "
-                          "blur/pixelate: obscure; fill: solid color; highlight: outline it (to check tracking)."),
+        Literal["replace", "replace_text", "recolor", "remove", "blur", "pixelate", "fill", "highlight"],
+        Field(description="replace: put replacement image on the target; replace_text: show `text` on the target "
+                          "in its own colors (no image needed); recolor: change the target's ink color to "
+                          "fill_color, keeping shading; remove: erase + fill from surroundings; blur/pixelate: "
+                          "obscure; fill: solid color; highlight: outline it (to check tracking)."),
     ],
     replacement_path: Annotated[
         str | None,
@@ -404,7 +455,7 @@ async def apply_to_target(
     padding: Annotated[int, Field(ge=0, le=100, description="Grow the affected area by this many pixels.")] = 4,
     opacity: Annotated[float, Field(ge=0, le=1)] = 1.0,
     strength: Annotated[int, Field(ge=1, le=200, description="Blur radius / pixel block size.")] = 25,
-    fill_color: Annotated[str, Field(description="Hex color for fill.")] = "#000000",
+    fill_color: Annotated[str, Field(description="Hex color for fill and recolor.")] = "#000000",
     frames_per_image: Annotated[
         int | None,
         Field(description="With a folder of replacements: frames each image stays on screen. Default: spread evenly."),
@@ -413,6 +464,19 @@ async def apply_to_target(
         Literal["original", "current"],
         Field(description="original = replace earlier edits on these frames; current = stack on top of them."),
     ] = "original",
+    text: Annotated[str | None, Field(description='For replace_text: the words to show, e.g. "ACME" '
+                                                  '(\\n for a new line).')] = None,
+    text_color: Annotated[str | None, Field(description="For replace_text: hex text color. Default: the "
+                                                        "target's own ink color.")] = None,
+    background_color: Annotated[str | None, Field(description="For replace_text: hex background. Default: the "
+                                                              "target's own background color.")] = None,
+    match_lighting: Annotated[bool, Field(description="For replace/replace_text: brighten/darken the replacement "
+                                                      "per frame to follow the scene's lighting.")] = False,
+    font: Annotated[str | None, Field(description="For replace_text: any installed font name or .ttf/.otf path. "
+                                                  "Default: a bold system font for the text's script.")] = None,
+    design: Annotated[dict | None, Field(description="For replace_text: extra text design (outline_color, "
+                                                     "shadow_color, glow_color, gradient, rotate... same keys as "
+                                                     "add_captions' design).")] = None,
 ) -> list:
     """Use to change the located target in EVERY frame where it appears with one call — it follows the target's
     position, size and perspective. Instant: the edit is recorded and previewed; render_video/save_photos
@@ -420,8 +484,192 @@ async def apply_to_target(
     _idle(project_id)
     result, preview = await _run(
         ops.apply_to_target, project_id, operation, replacement_path, frame_indices, fit, feather, padding,
-        opacity, strength, fill_color, frames_per_image, base, start_time, end_time,
+        opacity, strength, fill_color, frames_per_image, base, start_time, end_time, text, text_color,
+        background_color, match_lighting, font, design,
     )
+    return _out(result, preview)
+
+
+@tool(EDIT)
+async def adjust_frames(
+    project_id: str,
+    frame_indices: FrameSelection = None,
+    start_time: StartTime = None,
+    end_time: EndTime = None,
+    brightness: Annotated[float | None, Field(ge=-100, le=100, description="-100 darker .. 100 brighter.")] = None,
+    contrast: Annotated[float | None, Field(ge=-100, le=100, description="-100 flat .. 100 punchy.")] = None,
+    exposure: Annotated[float | None, Field(ge=-3, le=3, description="Stops (EV): +1 = twice as bright.")] = None,
+    gamma: Annotated[float | None, Field(ge=0.2, le=5, description=">1 lifts midtones/shadows, <1 deepens them.")] = None,
+    saturation: Annotated[float | None, Field(ge=-100, le=100, description="-100 = black & white, 100 = vivid.")] = None,
+    hue_shift: Annotated[float | None, Field(ge=-180, le=180, description="Rotate all colors by degrees.")] = None,
+    temperature: Annotated[float | None, Field(ge=-100, le=100, description="-100 cooler/blue .. 100 warmer/orange.")] = None,
+    tint: Annotated[float | None, Field(ge=-100, le=100, description="-100 greener .. 100 more magenta.")] = None,
+    grayscale: Annotated[bool, Field(description="Black & white.")] = False,
+    sepia: Annotated[float | None, Field(ge=0, le=1, description="Sepia/vintage tone amount 0..1.")] = None,
+    invert: Annotated[bool, Field(description="Negative image.")] = False,
+    auto_white_balance: Annotated[bool, Field(description="Remove color casts (measured once on sample frames, "
+                                                          "no flicker).")] = False,
+    auto_levels: Annotated[bool, Field(description="Stretch dark/washed-out footage to full black..white.")] = False,
+    local_contrast: Annotated[float | None, Field(ge=0, le=1, description="CLAHE detail/clarity boost 0..1; "
+                                                                          "good for dull or hazy shots.")] = None,
+    denoise: Annotated[float | None, Field(ge=0, le=30, description="Grain/noise removal strength (3-10 typical). "
+                                                                    "Slow on long videos.")] = None,
+    blur: Annotated[float | None, Field(ge=0, le=200, description="Gaussian blur radius in px (soften, or hide a "
+                                                                  "region).")] = None,
+    sharpen: Annotated[float | None, Field(ge=0, le=100, description="Unsharp-mask amount (20-60 typical).")] = None,
+    pixelate: Annotated[float | None, Field(ge=0, le=200, description="Mosaic block size in px (censor a "
+                                                                      "region).")] = None,
+    vignette: Annotated[float | None, Field(ge=0, le=100, description="Darken the edges (30-60 typical).")] = None,
+    fade_in_seconds: Annotated[float | None, Field(ge=0, le=60, description="Fade from black at the start of "
+                                                                            "the selected frames (videos).")] = None,
+    fade_out_seconds: Annotated[float | None, Field(ge=0, le=60, description="Fade to black at the end of the "
+                                                                             "selected frames (videos).")] = None,
+    region: Annotated[
+        list[float] | None,
+        Field(description="Only adjust this area: [x, y, width, height] in pixels, or fractions 0-1 of the frame "
+                          "(e.g. [0.7, 0, 0.3, 0.2] = top-right corner). Omit for the whole frame."),
+    ] = None,
+    region_shape: Annotated[Literal["rect", "ellipse"], Field(description="ellipse suits faces.")] = "rect",
+    feather: Annotated[int, Field(ge=0, le=200, description="Soft edge of the region in px.")] = 0,
+    base: Annotated[
+        Literal["replace_adjustments", "current", "original"],
+        Field(description="replace_adjustments = replace earlier adjust_frames on the same area (keep other "
+                          "edits); current = stack on top of everything; original = drop all earlier edits there."),
+    ] = "replace_adjustments",
+) -> list:
+    """Use for classic photo/video editing done with OpenCV, no AI or generated images needed: brightness,
+    contrast, exposure, color (saturation, temperature, hue, B&W, sepia), auto color/levels, clarity, denoise,
+    sharpen, blur, pixelate, vignette, fade in/out — on the whole frame or just a region, on all frames or only a
+    time range. Instant: recorded with a preview; render_video/save_photos produces the result."""
+    _idle(project_id)
+    values = dict(brightness=brightness, contrast=contrast, exposure=exposure, gamma=gamma, saturation=saturation,
+                  hue_shift=hue_shift, temperature=temperature, tint=tint, grayscale=grayscale, sepia=sepia,
+                  invert=invert, auto_white_balance=auto_white_balance, auto_levels=auto_levels,
+                  local_contrast=local_contrast, denoise=denoise, blur=blur, sharpen=sharpen, pixelate=pixelate,
+                  vignette=vignette, fade_in_seconds=fade_in_seconds, fade_out_seconds=fade_out_seconds)
+    result, preview = await _run(ops.adjust_frames, project_id, values, frame_indices, start_time, end_time,
+                                 region, region_shape, feather, base)
+    return _out(result, preview)
+
+
+@tool(EDIT)
+async def add_captions(
+    project_id: str,
+    subtitles_path: Annotated[str | None, Field(description=f"An .srt to burn in (e.g. from extract_audio or "
+                                                            f"apply_cuts, or one you fixed). {PastedPath}")] = None,
+    text: Annotated[str | None, Field(description="Fixed text instead of speech: a title, label or watermark "
+                                                  "(shown between start_time and end_time; on photos, on "
+                                                  "frame_indices).")] = None,
+    start_time: StartTime = None,
+    end_time: EndTime = None,
+    frame_indices: FrameSelection = None,
+    words_per_caption: Annotated[int | None, Field(ge=1, le=20, description="Short punchy captions of N words "
+                                                                            "(2-4 = Reels/TikTok style). Default: "
+                                                                            "phrases up to max_chars.")] = None,
+    max_chars: Annotated[int, Field(ge=10, le=120, description="Longest caption in characters (wrapped to "
+                                                               "2 lines).")] = 42,
+    model: Annotated[
+        Literal["tiny", "base", "small", "medium", "large-v3", "turbo"],
+        Field(description="Speech-to-text model when transcribing (small/medium = more accurate)."),
+    ] = "base",
+    language: Annotated[str | None, Field(description='Spoken language ("en", "hi"...). Default: auto.')] = None,
+    preset: Preset = None,
+    font: FontName = None,
+    font_size: FontSize = None,
+    color: TextColor = None,
+    highlight_color: HighlightColor = None,
+    animation: Animation = None,
+    position: Position = None,
+    outline_color: OutlineColor = None,
+    box_color: BoxColor = None,
+    uppercase: Annotated[bool | None, Field(description="ALL CAPS.")] = None,
+    design: Design = None,
+    mode: Annotated[
+        Literal["replace", "append", "clear"],
+        Field(description="replace = these captions replace earlier ones; append = add to them (e.g. a title on "
+                          "top of subtitles); clear = remove all captions."),
+    ] = "replace",
+    wait_seconds: WaitSeconds = WAIT,
+) -> list:
+    """Use for captions/subtitles burned INTO the video ("add captions", "subtitle this", "put text on it", "add a
+    title"). With no subtitles_path/text it transcribes the speech itself (local Whisper) and times the captions
+    from word timestamps — no AI needed; you only review the returned caption list. Also saves <name>_captions.srt.
+    Fully designable: a preset, any installed font, colors/gradient/outline/shadow/glow/box, spoken-word highlight,
+    animation, tilt, or "auto" values picked by analysing the video. Try looks first with preview_text_design.
+    Drawn after transform_output, so captions stay inside a 9:16 crop. Then render_video / save_photos."""
+    _idle(project_id)
+    style = _style(preset, font, font_size, color, highlight_color, animation, position, outline_color, box_color,
+                   uppercase, design)
+    return await _job(project_id, "add_captions", lambda job: ops.add_captions(
+        project_id, subtitles_path, text, start_time, end_time, frame_indices, words_per_caption, max_chars, model,
+        language, style, mode, job=job), wait_seconds)
+
+
+@tool(RO)
+async def preview_text_design(
+    project_id: str,
+    text: Annotated[str | None, Field(description="Sample text. Default: the caption already on that frame.")] = None,
+    frame_index: Annotated[int | None, Field(description="Frame to preview on. Default: a captioned frame or the "
+                                                         "middle.")] = None,
+    time: Annotated[TimeValue, Field(description="Or a time on the video instead of frame_index.")] = None,
+    preset: Preset = None,
+    font: FontName = None,
+    font_size: FontSize = None,
+    color: TextColor = None,
+    highlight_color: HighlightColor = None,
+    animation: Animation = None,
+    position: Position = None,
+    outline_color: OutlineColor = None,
+    box_color: BoxColor = None,
+    uppercase: Annotated[bool | None, Field(description="ALL CAPS.")] = None,
+    design: Design = None,
+) -> list:
+    """Use to TRY a caption/text design on a real frame before add_captions (nothing is recorded). Returns the
+    image plus an OpenCV analysis of the video (brightness/busyness where text can go, color palette, a suggested
+    design). Iterate on the user's design request ("make it neon", "like a comic", "elegant serif") with this,
+    then call add_captions with the same values."""
+    style = _style(preset, font, font_size, color, highlight_color, animation, position, outline_color, box_color,
+                   uppercase, design)
+    result, image = await _run(ops.preview_text_design, project_id, style, text, frame_index, time)
+    return _out(result, image)
+
+
+@tool(RO)
+async def list_fonts(
+    query: Annotated[str | None, Field(description='Part of a font name, e.g. "serif", "futura", "mono", '
+                                                   '"devanagari". Omit to list all families.')] = None,
+    limit: Annotated[int, Field(ge=1, le=1000)] = 200,
+) -> list:
+    """Use to see which fonts are installed (for the `font` of add_captions / preview_text_design / replace_text).
+    Any .ttf/.otf file can also be passed by path."""
+    from . import text as text_mod
+
+    return json.dumps(await _run(text_mod.list_fonts, query, limit), indent=1)
+
+
+@tool(EDIT)
+async def transform_output(
+    project_id: str,
+    crop: Annotated[
+        list[float] | None,
+        Field(description="Keep only [x, y, width, height] — pixels, or fractions 0-1 of the frame."),
+    ] = None,
+    aspect_ratio: Annotated[
+        str | None,
+        Field(description='Center-crop to an aspect: "9:16" (Reels/Shorts/TikTok), "1:1", "4:5", "16:9".'),
+    ] = None,
+    rotate: Annotated[Literal[0, 90, 180, 270], Field(description="Degrees clockwise.")] = 0,
+    flip: Literal["none", "horizontal", "vertical", "both"] = "none",
+    width: Annotated[int | None, Field(ge=16, le=8192, description="Output width in px (height follows the "
+                                                                   "aspect unless also given).")] = None,
+    height: Annotated[int | None, Field(ge=16, le=8192, description="Output height in px.")] = None,
+    reset: Annotated[bool, Field(description="Remove the output transform.")] = False,
+) -> list:
+    """Use to crop, change aspect ratio (e.g. vertical 9:16), rotate, mirror/flip or resize the WHOLE output video
+    or photos (OpenCV, no AI). Applied last when rendering, after all other edits; calling again replaces it."""
+    _idle(project_id)
+    result, preview = await _run(ops.transform_output, project_id, crop, aspect_ratio, rotate, flip, width, height,
+                                 reset)
     return _out(result, preview)
 
 

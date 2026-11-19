@@ -227,3 +227,42 @@ def contact_sheet(tiles: list[tuple[np.ndarray, str]], columns: int = 4, tile_wi
         y, x = r * (tile_h + 4), c * (tile_width + 4)
         sheet[y:y + t.shape[0], x:x + t.shape[1]] = t
     return sheet
+
+
+def recolor(frame: np.ndarray, quad, bg_bgr, fg_bgr, new_bgr, padding: int = 0, feather: int = 2) -> np.ndarray:
+    """Turn the target's "ink" (pixels closer to its foreground color than its background) into new_bgr.
+
+    Shading is kept: each pixel's lightness moves by the same amount as the ink's average does, so
+    folds, gradients and lighting stay visible. The two reference colors come from the target image
+    (measured once), which keeps the result stable from frame to frame.
+    """
+    region = region_mask(frame.shape, quad, padding)
+    x, y, w, h = cv2.boundingRect(region)
+    if w == 0 or h == 0:
+        return frame.copy()
+    roi = frame[y:y + h, x:x + w]
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+    ref = cv2.cvtColor(np.uint8([[bg_bgr, fg_bgr, new_bgr]]), cv2.COLOR_BGR2LAB).astype(np.float32)[0]
+    d_bg = np.linalg.norm(lab - ref[0], axis=2)
+    d_fg = np.linalg.norm(lab - ref[1], axis=2)
+    # Soft membership: 1 = clearly ink, 0 = clearly background.
+    ink = np.clip((d_bg - d_fg) / (np.linalg.norm(ref[0] - ref[1]) + 1e-3) * 1.5 + 0.5, 0, 1)
+    ink *= region[y:y + h, x:x + w] / 255.0
+    if feather > 0:
+        ink = cv2.GaussianBlur(ink.astype(np.float32), (0, 0), sigmaX=max(0.5, feather / 2))
+    out_lab = lab.copy()
+    out_lab[:, :, 0] = np.clip(lab[:, :, 0] - ref[1][0] + ref[2][0], 0, 255)
+    out_lab[:, :, 1:] = ref[2][1:]
+    new = cv2.cvtColor(out_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+    out = frame.copy()
+    out[y:y + h, x:x + w] = _composite(roi, new, ink)
+    return out
+
+
+def match_gain(roi: np.ndarray, quad, reference_luma: float) -> float:
+    """How much brighter/darker the target looks here than in the target image (for match_lighting)."""
+    mask = region_mask(roi.shape, quad)
+    if not mask.any() or reference_luma <= 1:
+        return 1.0
+    luma = float(cv2.mean(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), mask=mask)[0])
+    return float(np.clip(luma / reference_luma, 0.4, 1.8))
